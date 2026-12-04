@@ -89,7 +89,7 @@ QString Translate(Label label) {
 		{tr::ayu_ArchiveLegacyForum, u"请在群内选择具体话题"},
 		{tr::ayu_ArchiveImportDo, u"导入"},
 		{tr::ayu_ArchiveSaved, u"已保存"},
-		{tr::ayu_ArchiveDefaultScope, u"新订阅的账号默认规则"},
+		{tr::ayu_ArchiveDefaultScope, u"总订阅配置"},
 		{tr::ayu_ArchiveOptions, u"更多操作"},
 		{tr::ayu_ArchiveManual, u"手选"},
 		{tr::ayu_ArchiveLive, u"实时"},

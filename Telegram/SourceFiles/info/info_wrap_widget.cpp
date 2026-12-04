@@ -57,12 +57,15 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/ayu_settings.h"
+#include "ayu/archive/archive_panel.h"
+#include "ayu/archive/archive_text.h"
 #include "ayu/features/filters/filters_cache_controller.h"
 #include "ayu/ui/settings/filters/edit_filter.h"
 #include "ayu/ui/settings/filters/settings_filters_list.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "inline_bots/bot_attach_web_view.h"
 #include "styles/style_ayu_settings.h"
+#include "styles/style_menu_icons.h"
 #include "window/window_peer_menu.h"
 
 
@@ -395,6 +398,18 @@ void WrapWidget::createTopBar() {
 		close->setAccessibleName(tr::lng_sr_close_panel(tr::now));
 		close->addClickHandler([this] {
 			_controller->parentController()->closeThirdSection();
+		});
+	}
+	if (_controller->section().type() == Section::Type::SubscriptionDownloads) {
+		using namespace Ayu::Archive;
+		const auto settings = _topBar->addButton(
+			base::make_unique_q<Ui::IconButton>(_topBar, st::infoTopBarClose));
+		settings->setIconOverride(&st::menuIconSettings, &st::menuIconSettings);
+		settings->setObjectName(u"archiveGlobalSettings"_q);
+		settings->setAccessibleName(Translate(Label::DefaultScope));
+		settings->setToolTip(Translate(Label::DefaultScope));
+		settings->setClickedCallback([=] {
+			ShowRules(_controller->parentController(), {}, true);
 		});
 	}
 	_topBar->storyClicks() | rpl::on_next([=] {

@@ -109,6 +109,9 @@ void SaveRule(
 		const Rule &rule) {
 	if (defaults) {
 		store.db().transaction([&] {
+			if (!rule.directory.isEmpty()) {
+				store.setSetting(u"root"_q, QDir::cleanPath(rule.directory));
+			}
 			store.setSetting(u"default_mask"_q, QString::number(rule.mask));
 			store.setSetting(u"default_extensions"_q, rule.extensions);
 			store.setSetting(u"default_excluded"_q, rule.excluded);
@@ -173,11 +176,13 @@ Fn<HistoryInterval()> AddHistoryDates(
 		not_null<Ui::GenericBox *> box,
 		not_null<Window *> window,
 		not_null<Ui::VerticalLayout *> layout) {
-	const auto all = layout->add(object_ptr<Ui::Checkbox>(
-		layout,
-		Translate(Label::AllDates),
-		true,
-		st::defaultBoxCheckbox));
+	const auto all = layout->add(
+		object_ptr<Ui::Checkbox>(
+			layout,
+			Translate(Label::AllDates),
+			true,
+			st::defaultBoxCheckbox),
+		ChoiceRowPadding());
 	const auto wrap = layout->add(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
 		layout,
 		object_ptr<Ui::VerticalLayout>(layout)), style::margins());
@@ -227,7 +232,7 @@ void AddHistoryBatches(
 		object_ptr<Ui::VerticalLayout>(box),
 		style::margins());
 	struct BatchRows {
-		std::vector<std::tuple<qint64, bool, bool>> actions;
+		std::vector<std::tuple<qint64, bool, bool, bool>> actions;
 		std::vector<Ui::FlatLabel *> summaries;
 	};
 	const auto previous = box->lifetime().make_state<BatchRows>();
@@ -238,12 +243,14 @@ void AddHistoryBatches(
 			std::erase_if(batches, [&](const Row &row) {
 				return Number(row, "peer") != scope.peer || Number(row, "topic") != scope.topic;
 			});
-			auto actions = std::vector<std::tuple<qint64, bool, bool>>();
+			auto actions = std::vector<std::tuple<qint64, bool, bool, bool>>();
 			for (const auto &row : batches) {
+				const auto pending = !Number(row, "scanned") || Number(row, "pending");
 				actions.emplace_back(
 					Number(row, "id"),
-					!Number(row, "started"),
-					Number(row, "retry_at") == std::numeric_limits<qint64>::max());
+					pending && !Number(row, "started"),
+					Number(row, "retry_at") == std::numeric_limits<qint64>::max(),
+					pending);
 			}
 			const auto rebuild = previous->actions != actions;
 			if (rebuild) {
@@ -252,14 +259,17 @@ void AddHistoryBatches(
 				layout->clear();
 			}
 			const auto addAction = [&](Label label, Fn<void()> action) {
-				const auto button = layout->add(object_ptr<Ui::LinkButton>(
-					layout, Translate(label), st::boxLinkButton),
+				const auto button = layout->add(
+					object_ptr<Ui::RoundButton>(
+						layout,
+						TextFor(label),
+						(label == Label::StartBatch) ? st::defaultActiveButton : st::defaultLightButton),
 					ChoiceRowPadding());
 				button->setClickedCallback(crl::guard(window, std::move(action)));
 			};
 			for (auto i = size_t(0); i != batches.size(); ++i) {
 				const auto &row = batches[i];
-				const auto [id, canStart, canRetry] = previous->actions[i];
+				const auto [id, canStart, canRetry, canStop] = previous->actions[i];
 				const auto from = Number(row, "date_from");
 				const auto until = Number(row, "date_until");
 				const auto date = [](qint64 time) {
@@ -269,8 +279,12 @@ void AddHistoryBatches(
 				const auto range = (from && until)
 					? date(from) + u" – "_q + date(until - 1)
 					: Translate(Label::AllDates);
-				const auto state = Translate(
-					Number(row, "scanned") ? Label::Scanned : Label::Scanning);
+				const auto state = Translate(!Number(row, "scanned")
+					? Label::Scanning
+					: (!canStop && Number(row, "found") == Number(row, "completed")
+						&& Number(row, "found"))
+					? Label::Done
+					: Label::Scanned);
 				const auto stats = Translate(Label::Stats)
 					.arg(Number(row, "found"))
 					.arg(Number(row, "completed"))
@@ -282,6 +296,8 @@ void AddHistoryBatches(
 					previous->summaries[i]->setText(summary);
 					continue;
 				}
+				Ui::AddSkip(layout);
+				Ui::AddDivider(layout);
 				Ui::AddSkip(layout);
 				previous->summaries.push_back(layout->add(
 					object_ptr<Ui::FlatLabel>(layout, summary, st::boxLabel),
@@ -301,12 +317,14 @@ void AddHistoryBatches(
 						});
 					});
 				}
-				addAction(Label::StopBatch, [=] {
-					auto &archive = window->session().mediaArchive();
-					if (archive.apply([&](Store &store) { store.stopBatch(id); })) {
-						archive.retireDiscarded();
-					}
-				});
+				if (canStop) {
+					addAction(Label::StopBatch, [=] {
+						auto &archive = window->session().mediaArchive();
+						if (archive.apply([&](Store &store) { store.stopBatch(id); })) {
+							archive.retireDiscarded();
+						}
+					});
+				}
 			}
 		} catch (const std::exception &e) {
 			window->showToast(QString::fromUtf8(e.what()));
@@ -314,6 +332,62 @@ void AddHistoryBatches(
 	};
 	refresh();
 	window->session().mediaArchive().changes() | rpl::on_next(refresh, box->lifetime());
+}
+
+void AddLegacySettings(not_null<Ui::GenericBox *> box, not_null<Window *> window) {
+	const auto layout = box->verticalLayout();
+	Ui::AddSkip(layout);
+	Ui::AddDivider(layout);
+	Ui::AddSkip(layout);
+	const auto import = box->addRow(
+		object_ptr<Ui::RoundButton>(box, TextFor(Label::Import), st::defaultLightButton),
+		ChoiceRowPadding());
+	import->setClickedCallback(crl::guard(window, [=] {
+		WithRoot(window, crl::guard(box, [=] { ShowImport(window); }));
+	}));
+	const auto refresh = box->addRow(
+		object_ptr<Ui::RoundButton>(box, TextFor(Label::Refresh), st::defaultLightButton),
+		ChoiceRowPadding());
+	const auto linked = box->addRow(
+		object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
+			box, object_ptr<Ui::FlatLabel>(box, QString(), st::boxDividerLabel)));
+	const auto session = &window->session();
+	const auto refreshing = box->lifetime().make_state<bool>(false);
+	const auto update = [=] {
+		try {
+			const auto path = session->mediaArchive().store()->setting(u"legacy"_q);
+			refresh->setDisabled(*refreshing || path.isEmpty());
+			linked->entity()->setText(path);
+			linked->toggle(!path.isEmpty(), anim::type::instant);
+		} catch (const std::exception &e) {
+			refresh->setDisabled(true);
+			window->showToast(QString::fromUtf8(e.what()));
+		}
+	};
+	update();
+	session->mediaArchive().changes() | rpl::on_next(update, box->lifetime());
+	refresh->setClickedCallback(crl::guard(window, [=] {
+		if (refresh->isDisabled()) {
+			return;
+		}
+		const auto user = qint64(session->userId().bare);
+		auto &service = session->mediaArchive();
+		*refreshing = true;
+		refresh->setDisabled(true);
+		service.background(
+			[=](Store &store) {
+				ImportLegacy(store, store.setting(u"legacy"_q), user, {}, {}, true, LegacyPeer);
+			},
+			crl::guard(box, crl::guard(window, [=](QString error) {
+				*refreshing = false;
+				update();
+				if (error.isEmpty()) {
+					window->showToast(Translate(Label::Saved));
+				} else {
+					ShowError(window, error);
+				}
+			})));
+	}));
 }
 
 void RulesBox(
@@ -335,43 +409,12 @@ void RulesBox(
 			st::boxLabel));
 		Ui::AddSkip(layout);
 	}
-	const auto field = [&](Label label, const QString &value) {
-		return box->addRow(object_ptr<Ui::InputField>(
-			box,
-			st::defaultInputField,
-			Ui::InputField::Mode::SingleLine,
-			TextFor(label),
-			value));
-	};
-
-	const auto directory = defaults ? nullptr : field(Label::Destination, initial.directory);
-	if (directory) {
+	if (!defaults && !cursor) {
+		const auto history = box->addRow(
+			object_ptr<Ui::RoundButton>(box, TextFor(Label::History), st::defaultActiveButton),
+			ChoiceRowPadding());
+		history->setClickedCallback(crl::guard(window, [=] { ShowHistory(window, scope); }));
 		Ui::AddSkip(layout);
-		const auto choose = box->addRow(object_ptr<Ui::LinkButton>(
-			box,
-			Translate(Label::Choose),
-			st::boxLinkButton));
-		choose->setClickedCallback([=] {
-			PickDirectory(
-				box,
-				directory->getLastText(),
-				crl::guard(box, [=](QString path) {
-					directory->setTextWithTags({ path });
-				}));
-		});
-		if (!cursor) {
-			const auto hint = box->addRow(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
-				box,
-				object_ptr<Ui::FlatLabel>(
-					box,
-					Translate(Label::Inherit),
-					st::boxDividerLabel)));
-			const auto updateHint = [=] {
-				hint->toggle(directory->getLastText().trimmed().isEmpty(), anim::type::instant);
-			};
-			updateHint();
-			directory->changes() | rpl::on_next(updateHint, box->lifetime());
-		}
 	}
 	Ui::Checkbox *backfill = nullptr;
 	Fn<HistoryInterval()> historyDates;
@@ -386,11 +429,45 @@ void RulesBox(
 			style::margins());
 		historyDates = AddHistoryDates(box, window, wrap->entity());
 		wrap->toggleOn(backfill->checkedValue(), anim::type::instant);
-	} else if (!defaults) {
-		const auto history = box->addRow(object_ptr<Ui::LinkButton>(
-			box, Translate(Label::History), st::boxLinkButton));
-		history->setClickedCallback(crl::guard(window, [=] { ShowHistory(window, scope); }));
+	}
+	Ui::AddSkip(layout);
+	const auto field = [&](Label label, const QString &value) {
+		return box->addRow(object_ptr<Ui::InputField>(
+			box,
+			st::defaultInputField,
+			Ui::InputField::Mode::SingleLine,
+			TextFor(label),
+			value));
+	};
+
+	const auto directory = field(defaults ? Label::Root : Label::Destination, initial.directory);
+	if (directory) {
 		Ui::AddSkip(layout);
+		const auto choose = box->addRow(object_ptr<Ui::LinkButton>(
+			box,
+			Translate(Label::Choose),
+			st::boxLinkButton));
+		choose->setClickedCallback([=] {
+			PickDirectory(
+				box,
+				directory->getLastText(),
+				crl::guard(box, [=](QString path) {
+					directory->setTextWithTags({ path });
+				}));
+		});
+		if (!cursor && !defaults) {
+			const auto hint = box->addRow(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
+				box,
+				object_ptr<Ui::FlatLabel>(
+					box,
+					Translate(Label::Inherit),
+					st::boxDividerLabel)));
+			const auto updateHint = [=] {
+				hint->toggle(directory->getLastText().trimmed().isEmpty(), anim::type::instant);
+			};
+			updateHint();
+			directory->changes() | rpl::on_next(updateHint, box->lifetime());
+		}
 	}
 	constexpr auto categories = std::array{
 		std::pair{ Photo, Label::Photos },
@@ -419,6 +496,9 @@ void RulesBox(
 	const auto max = field(Label::Max, FormatMiB(initial.maxSize));
 	min->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
 	max->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
+	if (defaults) {
+		AddLegacySettings(box, window);
+	}
 
 	Ui::AddSkip(layout);
 
@@ -446,11 +526,12 @@ void RulesBox(
 		rule.maxSize = *maximum;
 		rule.extensions = allow->getLastText().trimmed();
 		rule.excluded = deny->getLastText().trimmed();
-		rule.directory = directory ? directory->getLastText().trimmed() : QString();
+		rule.directory = directory->getLastText().trimmed();
 		if (cursor && rule.directory.isEmpty()) {
 			rule.directory = initial.directory;
 		}
-		if (!rule.directory.isEmpty() && !QDir::isAbsolutePath(rule.directory)) {
+		if ((defaults && !initial.directory.isEmpty() && rule.directory.isEmpty())
+			|| (!rule.directory.isEmpty() && !QDir::isAbsolutePath(rule.directory))) {
 			directory->showError();
 			ShowError(window, Translate(Label::PathError));
 			return;
@@ -538,8 +619,12 @@ void HistoryBox(
 		not_null<Window *> window,
 		Source scope,
 		QString generation) {
-	SetupBox(box, Label::History);
-	const auto dates = AddHistoryDates(box, window, box->verticalLayout());
+	SetupBox(box, Label::Batch);
+	const auto layout = box->verticalLayout();
+	const auto title = scope.peerName + (scope.topic ? u" · #"_q + scope.topicName : QString());
+	box->addRow(object_ptr<Ui::FlatLabel>(box, title, st::boxLabel));
+	Ui::AddSkip(layout);
+	const auto dates = AddHistoryDates(box, window, layout);
 	AddHistoryBatches(box, window, scope);
 
 	box->addButton(TextFor(Label::Scan), crl::guard(window, [=] {
@@ -560,7 +645,7 @@ void HistoryBox(
 		})) {
 			ShowError(window, service.error());
 		}
-	}));
+	}), st::defaultActiveButton);
 	AddCancel(box);
 }
 
@@ -758,6 +843,9 @@ void OpenRules(
 			initial.excluded = store->setting(u"default_excluded"_q);
 			initial.minSize = store->setting(u"default_min"_q).toLongLong();
 			initial.maxSize = store->setting(u"default_max"_q).toLongLong();
+			if (defaults) {
+				initial.directory = store->setting(u"root"_q);
+			}
 			if (cursor) {
 				if (!store->source(scope.peer, scope.topic).isEmpty()) {
 					OpenRules(window, std::move(scope), false, std::nullopt);
