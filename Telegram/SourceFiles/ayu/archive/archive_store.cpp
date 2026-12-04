@@ -702,6 +702,7 @@ void Store::stopBatch(qint64 id) {
 Rows Store::batches() const {
 	return _db.rows(R"(SELECT b.*,s.peer_name,s.topic_name,COUNT(j.id) AS found,
 		COALESCE(SUM(j.state='done'),0) AS completed,
+		COALESCE(SUM(j.state IN ('queue','active','wait','publishing','failed','relocating')),0) AS pending,
 		COALESCE(SUM(CASE WHEN j.state NOT IN ('done','skipped','old') THEN MAX(j.size-j.ready,0) ELSE 0 END),0) AS bytes
 		FROM batches b JOIN sources s ON b.peer=s.peer AND b.topic=s.topic
 		LEFT JOIN members m ON m.batch=b.id LEFT JOIN jobs j ON j.id=m.job WHERE NOT b.stopped

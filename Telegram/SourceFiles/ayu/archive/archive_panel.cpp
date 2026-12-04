@@ -15,6 +15,7 @@
 #include "info/info_memento.h"
 #include "main/main_session.h"
 #include "mainwindow.h"
+#include "mainwidget.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/text/format_values.h"
 #include "ui/widgets/buttons.h"
@@ -69,6 +70,10 @@ QString Size(qint64 value) {
 
 QString Summary(const Service &service) {
 	return Translate(Label::Summary).arg(service.running()).arg(Size(service.speed()));
+}
+
+[[nodiscard]] bool HasJobMenu(const QString &state) {
+	return state != u"done"_q && state != u"publishing"_q && state != u"skipped"_q;
 }
 
 QString State(const Row &j) {
@@ -127,7 +132,11 @@ void RowDelegate::paint(QPainter *p,
 	auto opt = QStyleOptionViewItem(option);
 	initStyleOption(&opt, index);
 	opt.text.clear();
-	opt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &opt, p, opt.widget);
+	if (opt.state.testFlag(QStyle::State_Selected)) {
+		p->fillRect(opt.rect, st::windowBgOver->c);
+	} else {
+		opt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &opt, p, opt.widget);
+	}
 	if (index.column() != 0) {
 		return;
 	}
@@ -139,7 +148,6 @@ void RowDelegate::paint(QPainter *p,
 		iconSize,
 		iconSize);
 	const auto box = opt.rect.adjusted(2 * pad + iconSize, 0, -pad, 0);
-	const auto selected = opt.state.testFlag(QStyle::State_Selected);
 	p->save();
 	const auto kind = index.data(Qt::UserRole + 1).toString();
 	const auto row = index.data(Qt::UserRole).toMap();
@@ -167,7 +175,7 @@ void RowDelegate::paint(QPainter *p,
 		}
 	}
 	p->setFont(st::semiboldFont->f);
-	p->setPen(selected ? opt.palette.highlightedText().color() : st::windowFg->c);
+	p->setPen(st::windowFg->c);
 	const auto metric = index.data(Qt::UserRole + 5).toString();
 	const auto metricWidth =
 		metric.isEmpty() ? 0 : p->fontMetrics().horizontalAdvance(metric) + pad;
@@ -176,12 +184,11 @@ void RowDelegate::paint(QPainter *p,
 		std::max(0, box.width() - metricWidth));
 	p->drawText(box.adjusted(0, pad, 0, 0), Qt::AlignLeft | Qt::AlignTop, title);
 	if (!metric.isEmpty()) {
-		p->setPen(
-			selected ? opt.palette.highlightedText().color() : st::windowActiveTextFg->c);
+		p->setPen(st::windowActiveTextFg->c);
 		p->drawText(box.adjusted(0, pad, 0, 0), Qt::AlignRight | Qt::AlignTop, metric);
 	}
 	p->setFont(st::normalFont->f);
-	p->setPen(selected ? opt.palette.highlightedText().color() : st::windowSubTextFg->c);
+	p->setPen(st::windowSubTextFg->c);
 	const auto detail = p->fontMetrics().elidedText(index.data(Qt::UserRole + 3).toString(),
 		Qt::ElideRight,
 		box.width());
@@ -196,14 +203,15 @@ void RowDelegate::paint(QPainter *p,
 	p->restore();
 }
 
-class SourceButtons final : public Ui::RpWidget {
+class RowButtons final : public Ui::RpWidget {
 public:
-	explicit SourceButtons(QWidget *parent);
-	void setActions(Fn<void()> settings, Fn<void()> unsubscribe);
+	explicit RowButtons(QWidget *parent);
+	void setSubscriptionActions(Fn<void()> settings, Fn<void()> unsubscribe);
+	void setDownloadActions(Fn<void()> original, Fn<void()> folder, bool hasPath);
 
 private:
-	Ui::IconButton *_settings = nullptr;
-	Ui::IconButton *_unsubscribe = nullptr;
+	Ui::IconButton *_first = nullptr;
+	Ui::IconButton *_second = nullptr;
 
 };
 
@@ -232,7 +240,8 @@ private:
 	void actions();
 	void toggle();
 	void menu();
-	void tools();
+	void showOriginal(const Row &row);
+	void openFolder(const Row &row);
 	void unsubscribe(const Row &row);
 	void redirect(const Row &row);
 	void jobMenu(Ui::PopupMenu &menu, const Row &row);
@@ -257,7 +266,6 @@ private:
 	QPushButton *_emptyImport = nullptr;
 	QPushButton *_toggle = nullptr;
 	QToolButton *_more = nullptr;
-	QToolButton *_options = nullptr;
 	QPushButton *_prev = nullptr;
 	QPushButton *_next = nullptr;
 	int _page = 0;
@@ -266,29 +274,45 @@ private:
 	Source _focus;
 };
 
-SourceButtons::SourceButtons(QWidget *parent)
+RowButtons::RowButtons(QWidget *parent)
 : Ui::RpWidget(parent) {
 	const auto layout = new QHBoxLayout(this);
 	layout->setContentsMargins(0, 0, 0, 0);
 	layout->setSpacing(0);
-	_settings = new Ui::IconButton(this, st::boxTitleClose);
-	_settings->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
-	_settings->setIconOverride(&st::menuIconSettings, &st::menuIconSettings);
-	_settings->setObjectName(u"archiveSourceSettings"_q);
-	_settings->setAccessibleName(Translate(Label::Rules));
-	_settings->setToolTip(Translate(Label::Rules));
-	_unsubscribe = new Ui::IconButton(this, st::boxTitleClose);
-	_unsubscribe->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
-	_unsubscribe->setObjectName(u"archiveSourceUnsubscribe"_q);
-	_unsubscribe->setAccessibleName(Translate(Label::UnsubscribeDo));
-	_unsubscribe->setToolTip(Translate(Label::UnsubscribeDo));
-	layout->addWidget(_settings, 0, Qt::AlignVCenter);
-	layout->addWidget(_unsubscribe, 0, Qt::AlignVCenter);
+	_first = new Ui::IconButton(this, st::boxTitleClose);
+	_first->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
+	_second = new Ui::IconButton(this, st::boxTitleClose);
+	_second->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
+	layout->addWidget(_first, 0, Qt::AlignVCenter);
+	layout->addWidget(_second, 0, Qt::AlignVCenter);
 }
 
-void SourceButtons::setActions(Fn<void()> settings, Fn<void()> unsubscribe) {
-	_settings->setClickedCallback(std::move(settings));
-	_unsubscribe->setClickedCallback(std::move(unsubscribe));
+void RowButtons::setSubscriptionActions(Fn<void()> settings, Fn<void()> unsubscribe) {
+	_first->setIconOverride(&st::menuIconSettings, &st::menuIconSettings);
+	_first->setObjectName(u"archiveSourceSettings"_q);
+	_first->setAccessibleName(Translate(Label::Rules));
+	_first->setToolTip(Translate(Label::Rules));
+	_first->setClickedCallback(std::move(settings));
+	_second->setIconOverride(nullptr);
+	_second->setObjectName(u"archiveSourceUnsubscribe"_q);
+	_second->setAccessibleName(Translate(Label::UnsubscribeDo));
+	_second->setToolTip(Translate(Label::UnsubscribeDo));
+	_second->setDisabled(false);
+	_second->setClickedCallback(std::move(unsubscribe));
+}
+
+void RowButtons::setDownloadActions(Fn<void()> original, Fn<void()> folder, bool hasPath) {
+	_first->setIconOverride(&st::menuIconShowInChat, &st::menuIconShowInChat);
+	_first->setObjectName(u"archiveJobOriginal"_q);
+	_first->setAccessibleName(Translate(Label::Original));
+	_first->setToolTip(Translate(Label::Original));
+	_first->setClickedCallback(std::move(original));
+	_second->setIconOverride(&st::menuIconShowInFolder, &st::menuIconShowInFolder);
+	_second->setObjectName(u"archiveJobFolder"_q);
+	_second->setAccessibleName(Translate(Label::Folder));
+	_second->setToolTip(Translate(Label::Folder));
+	_second->setDisabled(!hasPath);
+	_second->setClickedCallback(std::move(folder));
 }
 
 Memento::Memento(bool tab, Source source)
@@ -371,12 +395,6 @@ Panel::Panel(QWidget *parent,
 	_tabs->addTab(Translate(Label::Jobs));
 	_tabs->setCurrentIndex(memento.downloads ? 1 : 0);
 	header->addWidget(_tabs, 1);
-	_options = new QToolButton(body);
-	_options->setAutoRaise(true);
-	_options->setFont(st::normalFont->f);
-	_options->setText(u"⋯"_q);
-	_options->setAccessibleName(Translate(Label::Tools));
-	header->addWidget(_options);
 	_status = new QLabel(body);
 	_status->setObjectName(u"archiveStatus"_q);
 	_status->setTextFormat(Qt::PlainText);
@@ -443,7 +461,6 @@ Panel::Panel(QWidget *parent,
 	footer->addStretch();
 	footer->addWidget(_prev);
 	footer->addWidget(_next);
-	connect(_options, &QToolButton::clicked, this, [=] { tools(); });
 	connect(_tabs, &QTabBar::currentChanged, this, [=] {
 		_page = 0;
 		_focus = {};
@@ -572,16 +589,21 @@ void Panel::append(const Row &r,
 	row->setData(0, Qt::UserRole + 5, metric);
 	row->setText(0, name + '\n' + detail);
 	row->setToolTip(0, detail);
+	auto buttons = static_cast<RowButtons *>(_list->itemWidget(row, 1));
+	if (!buttons) {
+		buttons = new RowButtons(_list);
+		_list->setItemWidget(row, 1, buttons);
+	}
 	if (kind == u"source"_q) {
-		auto buttons = static_cast<SourceButtons *>(_list->itemWidget(row, 1));
-		if (!buttons) {
-			buttons = new SourceButtons(_list);
-			_list->setItemWidget(row, 1, buttons);
-		}
 		const auto source = ToSource(r);
-		buttons->setActions(
+		buttons->setSubscriptionActions(
 			crl::guard(this, [=] { ShowRules(_window, source); }),
 			crl::guard(this, [=] { unsubscribe(r); }));
+	} else {
+		buttons->setDownloadActions(
+			crl::guard(this, [=] { showOriginal(r); }),
+			crl::guard(this, [=] { openFolder(r); }),
+			!Text(r, "path").isEmpty());
 	}
 }
 
@@ -605,7 +627,6 @@ void Panel::refresh() {
 		const auto restoreUpdates = gsl::finally([=] { _list->setUpdatesEnabled(true); });
 		_rowIndex = 0;
 		const auto jobs = _tabs->currentIndex() == 1;
-		_list->setColumnHidden(1, jobs);
 		_hasNext = false;
 		if (jobs) {
 			auto rows = store->jobs(PageSize + 1, _page * PageSize);
@@ -701,7 +722,8 @@ void Panel::actions() {
 	const auto row = selected();
 	const auto t = type();
 	const auto state = Text(row, "state");
-	_more->setVisible(!row.isEmpty());
+	_more->setVisible(!row.isEmpty()
+		&& (t == u"source"_q || HasJobMenu(state)));
 	const auto can = t == u"source"_q
 		|| (t == u"job"_q && state != u"done"_q && state != u"publishing"_q);
 	_toggle->setVisible(can);
@@ -736,35 +758,6 @@ void Panel::toggle() {
 		}
 	});
 	refresh();
-}
-
-void Panel::tools() {
-	_popup = base::make_unique_q<Ui::PopupMenu>(this, st::popupMenuWithIcons);
-	const auto menu = _popup.get();
-	menu->addAction(Translate(Label::Root), [=] {
-		PickDirectory(this, {}, crl::guard(this, [=](QString path) {
-			_service.apply([&](Store &store) { store.setSetting(u"root"_q, path); });
-		}));
-	});
-	menu->addAction(
-		Translate(Label::DefaultScope),
-		[=] { ShowRules(_window, {}, true); });
-	menu->addAction(Translate(Label::Import), [=] {
-		WithRoot(_window, crl::guard(this, [=] { ShowImport(_window); }));
-	});
-	if (_service.store() && !_service.store()->setting(u"legacy"_q).isEmpty()) {
-		menu->addAction(Translate(Label::Refresh), [=] {
-			const auto user = qint64(_window->session().userId().bare);
-			_service.background(
-				[=](Store &s) {
-					ImportLegacy(s, s.setting(u"legacy"_q), user, {}, {}, true, LegacyPeer);
-				},
-				crl::guard(this, [=](QString error) {
-					notice(error.isEmpty() ? Translate(Label::Saved) : error);
-				}));
-		});
-	}
-	menu->popup(_options->mapToGlobal(QPoint(0, _options->height())));
 }
 
 void Panel::unsubscribe(const Row &row) {
@@ -857,31 +850,39 @@ void Panel::sourceMenu(Ui::PopupMenu &menu, const Row &row) {
 	menu.addAction(Translate(Label::Unsub), [=] { unsubscribe(row); });
 }
 
+void Panel::showOriginal(const Row &row) {
+	const auto window = _window;
+	const auto peer = PeerId(quint64(Number(row, "peer")));
+	const auto message = MsgId(Number(row, "msg"));
+	const auto topic = Number(row, "topic");
+	if (!window->canShowThirdSectionWithoutResize()) {
+		window->closeThirdSection();
+	}
+	if (topic) {
+		window->showRepliesForMessage(
+			window->session().data().history(peer),
+			MsgId(topic),
+			message,
+			::Window::SectionShow::Way::Forward);
+	} else {
+		window->showPeerHistory(peer, ::Window::SectionShow::Way::Forward, message);
+	}
+}
+
+void Panel::openFolder(const Row &row) {
+	const auto path = Text(row, "path");
+	if (!path.isEmpty()) {
+		QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+	}
+}
+
 void Panel::jobMenu(Ui::PopupMenu &menu, const Row &row) {
 	const auto id = Number(row, "id");
 	const auto state = Text(row, "state");
-	menu.addAction(Translate(Label::Original), [=] {
-		const auto peer = PeerId(quint64(Number(row, "peer")));
-		const auto message = MsgId(Number(row, "msg"));
-		if (const auto topic = Number(row, "topic")) {
-			_window->showRepliesForMessage(_window->session().data().history(peer),
-				MsgId(topic),
-				message,
-				::Window::SectionShow::Way::Forward);
-		} else {
-			_window->showPeerHistory(peer, ::Window::SectionShow::Way::Forward, message);
-		}
-	});
-	const auto path = Text(row, "path");
-	if (!path.isEmpty()) {
-		menu.addAction(Translate(Label::Folder), [=] {
-			QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
-		});
-	}
 	if (state == u"wait"_q || state == u"failed"_q) {
 		menu.addAction(Translate(Label::ChangePath), [=] { redirect(row); });
 	}
-	if (state != u"done"_q && state != u"publishing"_q && state != u"skipped"_q) {
+	if (HasJobMenu(state)) {
 		menu.addAction(Translate(Label::Skip), [=] {
 			if (_service.apply([&](Store &s) { s.skipJob(id); })) {
 				_service.retireDiscarded();
@@ -892,7 +893,7 @@ void Panel::jobMenu(Ui::PopupMenu &menu, const Row &row) {
 
 void Panel::menu() {
 	const auto row = selected();
-	if (row.isEmpty()) {
+	if (row.isEmpty() || (type() == u"job"_q && !HasJobMenu(Text(row, "state")))) {
 		return;
 	}
 	_popup = base::make_unique_q<Ui::PopupMenu>(this, st::popupMenuWithIcons);
@@ -910,12 +911,12 @@ void Panel::menu() {
 void ShowPanel(not_null<Controller *> window, bool downloads, Source focus) {
 	auto params = ::Window::SectionShow(::Window::SectionShow::Way::Forward);
 	params.forbidLayer = true;
-	if (window->activeChatCurrent() && window->canShowThirdSectionWithoutResize()) {
-		Core::App().settings().setThirdSectionInfoEnabled(true);
-		window->resizeForThirdSection();
-		window->updateColumnLayout();
-		params.thirdColumn = true;
+	params.thirdColumn = true;
+	auto &settings = Core::App().settings();
+	if (!window->content()->isThirdSectionShown()) {
+		settings.setThirdSectionExtendedBy(0);
 	}
+	settings.setThirdSectionInfoEnabled(true);
 	window->showSection(
 		std::make_shared<Info::Memento>(std::vector<std::shared_ptr<Info::ContentMemento>>{
 			std::make_shared<Memento>(downloads, std::move(focus))}),

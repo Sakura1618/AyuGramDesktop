@@ -105,9 +105,22 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 // AyuGram includes
 #include "ayu/features/forward/ayu_forward.h"
+#include "info/info_content_widget.h"
 
 
 namespace {
+
+const auto kSubscriptionDock = u"archiveRightDock"_q;
+
+[[nodiscard]] bool IsSubscriptionDock(const Window::SectionWidget *section) {
+	return section && section->objectName() == kSubscriptionDock;
+}
+
+[[nodiscard]] bool IsSubscriptionSection(Window::SectionMemento *memento) {
+	const auto info = dynamic_cast<Info::Memento *>(memento);
+	return info && info->stackSize()
+		&& info->content()->section().type() == Info::Section::Type::SubscriptionDownloads;
+}
 
 void ClearBotStartToken(PeerData *peer) {
 	if (peer && peer->isUser() && peer->asUser()->isBot()) {
@@ -1872,7 +1885,9 @@ bool MainWidget::saveSectionInStack(
 void MainWidget::showSection(
 		std::shared_ptr<Window::SectionMemento> memento,
 		const SectionShow &params) {
-	if (_mainSection && _mainSection->showInternal(
+	if (!(params.thirdColumn && IsSubscriptionSection(memento.get()))
+		&& _mainSection
+		&& _mainSection->showInternal(
 			memento.get(),
 			params)) {
 		if (params.activation != anim::activation::background) {
@@ -1907,7 +1922,14 @@ void MainWidget::showSection(
 }
 
 void MainWidget::updateColumnLayout() {
-	updateWindowAdaptiveLayout();
+	if (IsSubscriptionDock(_thirdSection.data())
+		&& !Core::App().settings().thirdSectionInfoEnabled()) {
+		destroyThirdSection();
+		_thirdShadow.destroy();
+		updateControlsGeometry();
+	} else {
+		updateWindowAdaptiveLayout();
+	}
 }
 
 Window::SectionSlideParams MainWidget::prepareThirdSectionAnimation(Window::SectionWidget *section) {
@@ -2002,12 +2024,16 @@ void MainWidget::showNewSection(
 	}
 	auto saveInStack = (params.way == SectionShow::Way::Forward);
 	const auto thirdSectionTop = getThirdSectionTop();
+	const auto subscriptionDock = params.thirdColumn && IsSubscriptionSection(memento.get());
+	const auto thirdWidth = isThreeColumn()
+		? _thirdColumnWidth
+		: std::min(width(), st::columnMinimalWidthThird);
 	const auto newThirdGeometry = QRect(
-		width() - _thirdColumnWidth,
+		width() - thirdWidth,
 		thirdSectionTop,
-		_thirdColumnWidth,
+		thirdWidth,
 		height() - thirdSectionTop);
-	auto newThirdSection = (isThreeColumn() && params.thirdColumn)
+	auto newThirdSection = (params.thirdColumn && (isThreeColumn() || subscriptionDock))
 		? memento->createWidget(
 			this,
 			_controller,
@@ -2057,14 +2083,17 @@ void MainWidget::showNewSection(
 			|| memento->instant()) {
 			return false;
 		}
+		if (newThirdSection) {
+			return _thirdSection != nullptr
+				&& (isOneColumn() || params.way != SectionShow::Way::ClearStack);
+		}
 		if (fromBottom) {
 			return true;
 		}
 		if (!isOneColumn() && params.way == SectionShow::Way::ClearStack) {
 			return false;
 		} else if (isOneColumn()
-			|| (newThirdSection && _thirdSection)
-			|| (newMainSection && isMainSectionShown())) {
+			|| isMainSectionShown()) {
 			return true;
 		}
 		return false;
@@ -2089,6 +2118,9 @@ void MainWidget::showNewSection(
 		? _thirdSection
 		: _mainSection;
 	if (newThirdSection) {
+		if (subscriptionDock) {
+			newThirdSection->setObjectName(kSubscriptionDock);
+		}
 		_thirdSection = std::move(newThirdSection);
 		_thirdSection->removeRequests(
 		) | rpl::on_next([=] {
@@ -2436,6 +2468,12 @@ void MainWidget::orderWidgets() {
 	if (_thirdColumnResizeArea) {
 		_thirdColumnResizeArea->raise();
 	}
+	if (!isThreeColumn() && IsSubscriptionDock(_thirdSection.data())) {
+		if (_thirdShadow) {
+			_thirdShadow->raise();
+		}
+		_thirdSection->raise();
+	}
 	if (_connecting) {
 		_connecting->raise();
 	}
@@ -2633,9 +2671,9 @@ void MainWidget::showAll() {
 			_history->show();
 			_history->updateControlsGeometry();
 		}
-		if (_thirdSection) {
-			_thirdSection->show();
-		}
+	}
+	if (_thirdSection && (!isOneColumn() || IsSubscriptionDock(_thirdSection.data()))) {
+		_thirdSection->show();
 		if (_thirdShadow) {
 			_thirdShadow->show();
 		}
@@ -2714,7 +2752,8 @@ void MainWidget::updateControlsGeometry() {
 				}
 			}
 		}
-	} else {
+	} else if (!IsSubscriptionDock(_thirdSection.data())
+		|| !Core::App().settings().thirdSectionInfoEnabled()) {
 		destroyThirdSection();
 		_thirdShadow.destroy();
 	}
@@ -2752,15 +2791,9 @@ void MainWidget::updateControlsGeometry() {
 			_contentScrollAddToY);
 		if (_hider) _hider->setGeometry(0, 0, dialogsWidth, height());
 	} else {
-		auto thirdSectionWidth = _thirdSection ? _thirdColumnWidth : 0;
-		if (_thirdSection) {
-			auto thirdSectionTop = getThirdSectionTop();
-			_thirdSection->setGeometry(
-				width() - thirdSectionWidth,
-				thirdSectionTop,
-				thirdSectionWidth,
-				height() - thirdSectionTop);
-		}
+		const auto thirdSectionWidth = (_thirdSection && isThreeColumn())
+			? _thirdColumnWidth
+			: 0;
 		const auto shadowTop = _controller->window().verticalShadowTop();
 		const auto shadowHeight = height() - shadowTop;
 		if (_dialogs) {
@@ -2772,13 +2805,6 @@ void MainWidget::updateControlsGeometry() {
 		if (_sideShadow) {
 			_sideShadow->setGeometryToLeft(
 				dialogsWidth,
-				shadowTop,
-				st::lineWidth,
-				shadowHeight);
-		}
-		if (_thirdShadow) {
-			_thirdShadow->setGeometryToLeft(
-				width() - thirdSectionWidth - st::lineWidth,
 				shadowTop,
 				st::lineWidth,
 				shadowHeight);
@@ -2823,6 +2849,34 @@ void MainWidget::updateControlsGeometry() {
 		_mainSection->setGeometryWithTopMoved(
 			mainSectionGeometry,
 			_contentScrollAddToY);
+	}
+	if (_thirdSection) {
+		const auto overlay = !isThreeColumn();
+		const auto sideWidth = overlay
+			? std::min(width(), st::columnMinimalWidthThird)
+			: _thirdColumnWidth;
+		const auto sideTop = getThirdSectionTop();
+		_thirdSection->setGeometry(width() - sideWidth, sideTop, sideWidth, height() - sideTop);
+		if (_thirdShadow) {
+			const auto shadowTop = _controller->window().verticalShadowTop();
+			if (overlay) {
+				_thirdShadow->setGeometry(
+					width() - sideWidth - st::lineWidth,
+					shadowTop,
+					st::lineWidth,
+					height() - shadowTop);
+				_thirdShadow->raise();
+			} else {
+				_thirdShadow->setGeometryToLeft(
+					width() - sideWidth - st::lineWidth,
+					shadowTop,
+					st::lineWidth,
+					height() - shadowTop);
+			}
+		}
+		if (overlay) {
+			_thirdSection->raise();
+		}
 	}
 	refreshResizeAreas();
 	if (_player) {
@@ -2985,6 +3039,10 @@ auto MainWidget::thirdSectionForCurrentMainSection(
 void MainWidget::updateThirdColumnToCurrentChat(
 		Dialogs::Key key,
 		bool canWrite) {
+	if (IsSubscriptionDock(_thirdSection.data())) {
+		_thirdSectionFromStack.reset();
+		return;
+	}
 	auto saveOldThirdSection = [&] {
 		if (saveThirdSectionToStackBack()) {
 			_stack.back()->setThirdSectionMemento(
