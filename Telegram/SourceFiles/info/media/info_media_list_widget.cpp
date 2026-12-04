@@ -84,6 +84,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtWidgets/QApplication>
 #include <QtGui/QClipboard>
 
+// AyuGram includes
+#include "ayu/archive/archive_panel.h"
+#include "ayu/archive/archive_service.h"
+
+
 namespace Info {
 namespace Media {
 namespace {
@@ -188,6 +193,9 @@ Main::Session &ListWidget::session() const {
 
 void ListWidget::start() {
 	setMouseTracking(true);
+	if (const auto archive = session().mediaArchiveIfReady()) {
+		archive->changes() | rpl::on_next([=] { update(); }, lifetime());
+	}
 
 	_controller->setSearchEnabledByContent(false);
 
@@ -1312,6 +1320,7 @@ void ListWidget::paintEvent(QPaintEvent *e) {
 	context.scrollCache = &_rowsScrollCache;
 	context.hoveredItem = _overLayout;
 	context.bg = _controller->listBackground();
+	context.archiveBadges = !_controller->isDownloads() && !_controller->storiesPeer();
 	if (_mouseAction == MouseAction::Reordering && _reorderState.item) {
 		context.draggedItem = _reorderState.item;
 	}
@@ -1481,6 +1490,15 @@ void ListWidget::showContextMenu(
 	_contextMenu = base::make_unique_q<Ui::PopupMenu>(
 		this,
 		st::popupMenuWithIcons);
+	if (!_controller->isDownloads() && !_controller->storiesPeer()) {
+		auto ids = std::vector<FullMsgId>();
+		if (overSelected == SelectionState::OverSelectedItems) {
+			for (const auto &[entry, selection] : _selected) ids.push_back(entry->fullId());
+		} else {
+			ids.push_back(item->fullId());
+		}
+		Ayu::Archive::AddMediaAction(_controller->parentController(), _contextMenu.get(), ids);
+	}
 	if (item->isHistoryEntry()) {
 		_contextMenu->addAction(
 			tr::lng_context_to_msg(tr::now),

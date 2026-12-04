@@ -81,6 +81,8 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QClipboard>
 
 // AyuGram includes
+#include "ayu/archive/archive_panel.h"
+#include "ayu/archive/archive_text.h"
 #include "ayu/ayu_settings.h"
 #include "ayu/utils/telegram_helpers.h"
 #include "boxes/abstract_box.h"
@@ -705,6 +707,10 @@ void MainMenu::setupMenu() {
 			st::mainMenuButton,
 			std::move(descriptor));
 	};
+	addAction(
+		rpl::single(Ayu::Archive::Translate(Ayu::Archive::Label::Title)),
+		{ &st::menuIconDownload }
+	)->setClickedCallback([=] { Ayu::Archive::ShowPanel(controller); });
 	if (!_controller->session().supportMode()) {
 		if (settings.showMyProfileInDrawer())
 		_menu->add(

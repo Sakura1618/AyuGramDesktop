@@ -173,6 +173,7 @@ public:
 		Members,
 		Settings,
 		Downloads,
+		SubscriptionDownloads,
 		Stories,
 		SavedMusic,
 		PollResults,

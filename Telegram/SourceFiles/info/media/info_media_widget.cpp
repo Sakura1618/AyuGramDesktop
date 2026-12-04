@@ -25,6 +25,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "window/window_session_controller.h"
 #include "styles/style_menu_icons.h"
 
+#include <QtWidgets/QPushButton>
+
+// AyuGram includes
+#include "ayu/archive/archive_panel.h"
+
+
 namespace Info::Media {
 
 std::optional<int> TypeToTabIndex(Type type) {
@@ -145,6 +151,17 @@ Widget::Widget(QWidget *parent, not_null<Controller*> controller)
 		this,
 		controller));
 	_inner->setScrollHeightValue(scrollHeightValue());
+	const auto add = new QPushButton(this);
+	add->hide();
+	Ayu::Archive::SetupSelectionButton(add, controller->parentController(),
+		_inner->selectedListValue(), [=](bool visible) {
+			setScrollBottomSkip(visible ? add->sizeHint().height() : 0);
+			add->raise();
+		}, lifetime());
+	sizeValue() | rpl::on_next([=](QSize size) {
+		const auto h = add->sizeHint().height();
+		add->setGeometry(0, size.height() - h, size.width(), h);
+	}, lifetime());
 	_inner->scrollToRequests(
 	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		scrollTo(request);

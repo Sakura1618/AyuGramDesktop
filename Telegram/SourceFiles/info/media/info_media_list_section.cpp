@@ -15,6 +15,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_chat_helpers.h"
 #include "styles/style_info.h"
 
+// AyuGram includes
+#include "ayu/archive/archive_panel.h"
+
+
 namespace Info::Media {
 namespace {
 
@@ -277,6 +281,7 @@ void ListSection::paint(
 				clip.translated(-point),
 				itemSelection(item, context),
 				&localContext);
+			if (context.archiveBadges) Ayu::Archive::PaintBadge(p, item->getItem());
 			p.translate(-point.x(), -point.y());
 		};
 		_mosaic.paint(std::move(paintItem), clip);
@@ -332,6 +337,7 @@ void ListSection::paint(
 					selection,
 					&localContext);
 			}
+			if (context.archiveBadges) Ayu::Archive::PaintBadge(p, item->getItem());
 			p.translate(-rect.topLeft());
 
 			if (_canReorder && isOneColumn()) {

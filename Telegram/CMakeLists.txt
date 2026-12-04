@@ -207,6 +207,24 @@ set(ayugram_files
         ayu/ui/components/saved_music.h
         ayu/libs/json.hpp
         ayu/libs/json_ext.hpp
+        ayu/archive/archive_dialogs.cpp
+        ayu/archive/archive_file.cpp
+        ayu/archive/archive_file.h
+        ayu/archive/archive_history.h
+        ayu/archive/archive_import.cpp
+        ayu/archive/archive_panel.cpp
+        ayu/archive/archive_panel.h
+        ayu/archive/archive_peers.cpp
+        ayu/archive/archive_peers.h
+        ayu/archive/archive_selection.cpp
+        ayu/archive/archive_service.cpp
+        ayu/archive/archive_service.h
+        ayu/archive/archive_store.cpp
+        ayu/archive/archive_store.h
+        ayu/archive/archive_text.cpp
+        ayu/archive/archive_text.h
+        ayu/archive/archive_writer.cpp
+        ayu/archive/archive_writer.h
         ayu/libs/sqlite/sqlite3.c
         ayu/libs/sqlite/sqlite3.h
         ayu/libs/sqlite/sqlite_orm.h

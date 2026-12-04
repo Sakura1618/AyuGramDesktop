@@ -13,6 +13,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 
 class ApiWrap;
 
+namespace Ayu::Archive {
+class Service;
+} // namespace Ayu::Archive
+
 namespace Api {
 class Updates;
 class SendProgressManager;
@@ -117,6 +121,10 @@ public:
 	Session &operator=(const Session &other) = delete;
 
 	[[nodiscard]] Account &account() const;
+	[[nodiscard]] Ayu::Archive::Service &mediaArchive() const;
+	[[nodiscard]] Ayu::Archive::Service *mediaArchiveIfReady() const {
+		return _mediaArchive.get();
+	}
 	[[nodiscard]] Storage::Account &local() const;
 	[[nodiscard]] Domain &domain() const;
 	[[nodiscard]] Storage::Domain &domainLocal() const;
@@ -320,6 +328,7 @@ private:
 	// _data depends on _downloader / _uploader.
 	const std::unique_ptr<Data::Session> _data;
 	const not_null<UserData*> _user;
+	std::unique_ptr<Ayu::Archive::Service> _mediaArchive;
 
 	// _emojiStickersPack depends on _data.
 	const std::unique_ptr<Stickers::EmojiPack> _emojiStickersPack;
