@@ -35,6 +35,15 @@ rpl::producer<QString> TextFor(Label label) {
 	return rpl::single(Translate(label));
 }
 
+[[nodiscard]] style::margins ChoiceRowPadding() {
+	return {
+		st::boxRowPadding.left(),
+		st::settingsSendTypePadding.top(),
+		st::boxRowPadding.right(),
+		st::settingsSendTypePadding.bottom(),
+	};
+}
+
 void SetupBox(not_null<Ui::GenericBox *> box, Label title) {
 	box->setWidth(st::boxWideWidth);
 	box->setTitle(TextFor(title));
@@ -137,11 +146,13 @@ void RulesBox(
 	auto checks = std::array<Ui::Checkbox *, categories.size()>();
 	for (auto i = size_t(0); i != categories.size(); ++i) {
 		const auto [kind, label] = categories[i];
-		checks[i] = box->addRow(object_ptr<Ui::Checkbox>(
-			box,
-			Translate(label),
-			(initial.mask & kind) != 0,
-			st::defaultBoxCheckbox));
+		checks[i] = box->addRow(
+			object_ptr<Ui::Checkbox>(
+				box,
+				Translate(label),
+				(initial.mask & kind) != 0,
+				st::defaultBoxCheckbox),
+			ChoiceRowPadding());
 	}
 	const auto field = [&](Label label, const QString &value) {
 		return box->addRow(object_ptr<Ui::InputField>(
@@ -388,11 +399,13 @@ void ImportBox(
 			const QString &text,
 			const QString &details,
 			bool enabled = true) {
-		const auto check = layout->add(object_ptr<Ui::Checkbox>(
-			layout,
-			text + u"\n"_q + details,
-			false,
-			st::defaultBoxCheckbox), st::boxRowPadding);
+		const auto check = layout->add(
+			object_ptr<Ui::Checkbox>(
+				layout,
+				text + u"\n"_q + details,
+				false,
+				st::defaultBoxCheckbox),
+			ChoiceRowPadding());
 		check->setAllowTextLines(3);
 		check->setDisabled(!enabled);
 		return check;
