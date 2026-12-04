@@ -2,11 +2,15 @@
 
 #include "ayu/archive/archive_service.h"
 #include "ayu/archive/archive_text.h"
+#include "base/unixtime.h"
 #include "core/file_utilities.h"
 #include "main/main_session.h"
 #include "mainwindow.h"
 #include "ui/boxes/calendar_box.h"
 #include "ui/boxes/confirm_box.h"
+#include "ui/text/format_values.h"
+#include "ui/text/text_utilities.h"
+#include "ui/toast/toast.h"
 #include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/discrete_sliders.h"
@@ -17,9 +21,11 @@
 #include "window/window_session_controller.h"
 
 #include <QtCore/QDir>
+#include <QtCore/QFileInfo>
 #include <QtCore/QLocale>
 
 #include <cmath>
+#include <tuple>
 
 #include "styles/style_layers.h"
 #include "styles/style_settings.h"
@@ -117,20 +123,273 @@ void SaveRule(
 	store.changeRule(scope.peer, scope.topic, rule);
 }
 
+using HistoryInterval = std::pair<qint64, qint64>;
+
+[[nodiscard]] QString DefaultSubscriptionDirectory(Store &store, const Source &scope) {
+	const auto root = QDir(store.setting(u"root"_q));
+	const auto title = scope.topic ? scope.topicName : scope.peerName;
+	const auto name = SafeName(title.isEmpty()
+		? QString::number(scope.topic ? scope.topic : scope.peer)
+		: title);
+	const auto normalized = [](const QString &path) {
+		return QDir::cleanPath(QDir::fromNativeSeparators(path))
+			.normalized(QString::NormalizationForm_C).toCaseFolded();
+	};
+	auto occupied = QSet<QString>();
+	for (const auto &source : store.sources()) {
+		occupied.insert(normalized(QFileInfo(store.destination(source)).absolutePath()));
+	}
+	auto path = root.filePath(name);
+	for (auto number = 2; occupied.contains(normalized(path)); ++number) {
+		path = root.filePath(name + u" (%1)"_q.arg(number));
+	}
+	return path;
+}
+
+void ShowSubscriptionToast(
+		not_null<Window *> window,
+		const Source &scope,
+		const QString &generation) {
+	auto text = TextWithEntities{ Translate(Label::Added) + u"  "_q };
+	text.append(Ui::Text::Link(Translate(Label::Undo)));
+	window->showToast(Ui::Toast::Config{
+		.text = text,
+		.filter = crl::guard(window, [=](const auto &...) {
+			auto &service = window->session().mediaArchive();
+			if (service.apply([&](Store &store) {
+				if (generation == Text(store.source(scope.peer, scope.topic), "generation")) {
+					store.unsubscribe(scope.peer, scope.topic, false);
+				}
+			})) {
+				service.retireDiscarded();
+			}
+			return false;
+		}),
+		.duration = 5000,
+	});
+}
+
+Fn<HistoryInterval()> AddHistoryDates(
+		not_null<Ui::GenericBox *> box,
+		not_null<Window *> window,
+		not_null<Ui::VerticalLayout *> layout) {
+	const auto all = layout->add(object_ptr<Ui::Checkbox>(
+		layout,
+		Translate(Label::AllDates),
+		true,
+		st::defaultBoxCheckbox));
+	const auto wrap = layout->add(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+		layout,
+		object_ptr<Ui::VerticalLayout>(layout)), style::margins());
+	const auto dates = wrap->entity();
+	const auto dateRow = [=](Label label, QDate initial) {
+		const auto date = box->lifetime().make_state<rpl::variable<QDate>>(initial);
+		const auto button = dates->add(object_ptr<Ui::SettingsButton>(
+			dates,
+			date->value() | rpl::map([=](QDate value) {
+				return Translate(label)
+					+ u" · "_q
+					+ QLocale().toString(value, QLocale::ShortFormat);
+			}),
+			st::settingsButtonNoIcon));
+		button->setClickedCallback(crl::guard(window, [=] {
+			const auto day = date->current();
+			window->show(Box<Ui::CalendarBox>(Ui::CalendarBoxArgs{
+				.month = day,
+				.highlighted = day,
+				.callback = crl::guard(box, [=](QDate selected, Fn<void()> close) {
+					*date = selected;
+					close();
+				}),
+			}));
+		}));
+		return date;
+	};
+	const auto from = dateRow(Label::From, QDate::currentDate().addDays(-7));
+	const auto to = dateRow(Label::To, QDate::currentDate());
+	all->checkedValue() | rpl::on_next([=](bool wholeHistory) {
+		wrap->toggle(!wholeHistory, anim::type::instant);
+	}, box->lifetime());
+
+	return [=] {
+		return HistoryInterval{
+			all->checked() ? 0 : from->current().startOfDay().toSecsSinceEpoch(),
+			all->checked() ? 0 : to->current().addDays(1).startOfDay().toSecsSinceEpoch(),
+		};
+	};
+}
+
+void AddHistoryBatches(
+		not_null<Ui::GenericBox *> box,
+		not_null<Window *> window,
+		const Source &scope) {
+	const auto layout = box->addRow(
+		object_ptr<Ui::VerticalLayout>(box),
+		style::margins());
+	struct BatchRows {
+		std::vector<std::tuple<qint64, bool, bool>> actions;
+		std::vector<Ui::FlatLabel *> summaries;
+	};
+	const auto previous = box->lifetime().make_state<BatchRows>();
+	const auto refresh = [=] {
+		auto &service = window->session().mediaArchive();
+		try {
+			auto batches = service.store()->batches();
+			std::erase_if(batches, [&](const Row &row) {
+				return Number(row, "peer") != scope.peer || Number(row, "topic") != scope.topic;
+			});
+			auto actions = std::vector<std::tuple<qint64, bool, bool>>();
+			for (const auto &row : batches) {
+				actions.emplace_back(
+					Number(row, "id"),
+					!Number(row, "started"),
+					Number(row, "retry_at") == std::numeric_limits<qint64>::max());
+			}
+			const auto rebuild = previous->actions != actions;
+			if (rebuild) {
+				previous->actions = std::move(actions);
+				previous->summaries.clear();
+				layout->clear();
+			}
+			const auto addAction = [&](Label label, Fn<void()> action) {
+				const auto button = layout->add(object_ptr<Ui::LinkButton>(
+					layout, Translate(label), st::boxLinkButton),
+					ChoiceRowPadding());
+				button->setClickedCallback(crl::guard(window, std::move(action)));
+			};
+			for (auto i = size_t(0); i != batches.size(); ++i) {
+				const auto &row = batches[i];
+				const auto [id, canStart, canRetry] = previous->actions[i];
+				const auto from = Number(row, "date_from");
+				const auto until = Number(row, "date_until");
+				const auto date = [](qint64 time) {
+					return QLocale().toString(
+						QDateTime::fromSecsSinceEpoch(time).date(), QLocale::ShortFormat);
+				};
+				const auto range = (from && until)
+					? date(from) + u" – "_q + date(until - 1)
+					: Translate(Label::AllDates);
+				const auto state = Translate(
+					Number(row, "scanned") ? Label::Scanned : Label::Scanning);
+				const auto stats = Translate(Label::Stats)
+					.arg(Number(row, "found"))
+					.arg(Number(row, "completed"))
+					.arg(Ui::FormatSizeText(Number(row, "bytes")));
+				const auto error = Text(row, "error");
+				const auto summary = range + u" · "_q + state + u"\n"_q + stats
+					+ (error.isEmpty() ? QString() : u"\n"_q + error);
+				if (!rebuild) {
+					previous->summaries[i]->setText(summary);
+					continue;
+				}
+				Ui::AddSkip(layout);
+				previous->summaries.push_back(layout->add(
+					object_ptr<Ui::FlatLabel>(layout, summary, st::boxLabel),
+					st::boxRowPadding));
+				if (canStart) {
+					addAction(Label::StartBatch, [=] {
+						window->session().mediaArchive().apply(
+							[&](Store &store) { store.startBatch(id); });
+					});
+				}
+				if (canRetry) {
+					addAction(Label::Retry, [=] {
+						window->session().mediaArchive().apply([&](Store &store) {
+							store.db().execute(
+								"UPDATE batches SET retry_at=0,error='' WHERE id=? AND NOT stopped",
+								{ id });
+						});
+					});
+				}
+				addAction(Label::StopBatch, [=] {
+					auto &archive = window->session().mediaArchive();
+					if (archive.apply([&](Store &store) { store.stopBatch(id); })) {
+						archive.retireDiscarded();
+					}
+				});
+			}
+		} catch (const std::exception &e) {
+			window->showToast(QString::fromUtf8(e.what()));
+		}
+	};
+	refresh();
+	window->session().mediaArchive().changes() | rpl::on_next(refresh, box->lifetime());
+}
+
 void RulesBox(
 		not_null<Ui::GenericBox *> box,
 		not_null<Window *> window,
 		Source scope,
 		bool defaults,
 		Rule initial,
-		QString generation) {
-	SetupBox(box, defaults ? Label::DefaultScope : Label::Rules);
+		QString generation,
+		std::optional<qint64> cursor) {
+	SetupBox(box, cursor
+		? (scope.topic ? Label::SubscribeTopic : Label::SubscribeChat)
+		: (defaults ? Label::DefaultScope : Label::Rules));
 	const auto layout = box->verticalLayout();
 	if (!defaults) {
 		box->addRow(object_ptr<Ui::FlatLabel>(
 			box,
 			scope.peerName + (scope.topic ? u" · #"_q + scope.topicName : QString()),
 			st::boxLabel));
+		Ui::AddSkip(layout);
+	}
+	const auto field = [&](Label label, const QString &value) {
+		return box->addRow(object_ptr<Ui::InputField>(
+			box,
+			st::defaultInputField,
+			Ui::InputField::Mode::SingleLine,
+			TextFor(label),
+			value));
+	};
+
+	const auto directory = defaults ? nullptr : field(Label::Destination, initial.directory);
+	if (directory) {
+		Ui::AddSkip(layout);
+		const auto choose = box->addRow(object_ptr<Ui::LinkButton>(
+			box,
+			Translate(Label::Choose),
+			st::boxLinkButton));
+		choose->setClickedCallback([=] {
+			PickDirectory(
+				box,
+				directory->getLastText(),
+				crl::guard(box, [=](QString path) {
+					directory->setTextWithTags({ path });
+				}));
+		});
+		if (!cursor) {
+			const auto hint = box->addRow(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
+				box,
+				object_ptr<Ui::FlatLabel>(
+					box,
+					Translate(Label::Inherit),
+					st::boxDividerLabel)));
+			const auto updateHint = [=] {
+				hint->toggle(directory->getLastText().trimmed().isEmpty(), anim::type::instant);
+			};
+			updateHint();
+			directory->changes() | rpl::on_next(updateHint, box->lifetime());
+		}
+	}
+	Ui::Checkbox *backfill = nullptr;
+	Fn<HistoryInterval()> historyDates;
+	if (cursor) {
+		backfill = box->addRow(
+			object_ptr<Ui::Checkbox>(
+				box, Translate(Label::Batch), false, st::defaultBoxCheckbox),
+			ChoiceRowPadding());
+		const auto wrap = box->addRow(
+			object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+				box, object_ptr<Ui::VerticalLayout>(box)),
+			style::margins());
+		historyDates = AddHistoryDates(box, window, wrap->entity());
+		wrap->toggleOn(backfill->checkedValue(), anim::type::instant);
+	} else if (!defaults) {
+		const auto history = box->addRow(object_ptr<Ui::LinkButton>(
+			box, Translate(Label::History), st::boxLinkButton));
+		history->setClickedCallback(crl::guard(window, [=] { ShowHistory(window, scope); }));
 		Ui::AddSkip(layout);
 	}
 	constexpr auto categories = std::array{
@@ -154,14 +413,6 @@ void RulesBox(
 				st::defaultBoxCheckbox),
 			ChoiceRowPadding());
 	}
-	const auto field = [&](Label label, const QString &value) {
-		return box->addRow(object_ptr<Ui::InputField>(
-			box,
-			st::defaultInputField,
-			Ui::InputField::Mode::SingleLine,
-			TextFor(label),
-			value));
-	};
 	const auto allow = field(Label::Extensions, initial.extensions);
 	const auto deny = field(Label::Exclude, initial.excluded);
 	const auto min = field(Label::Min, FormatMiB(initial.minSize));
@@ -169,33 +420,6 @@ void RulesBox(
 	min->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
 	max->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
 
-	const auto directory = defaults ? nullptr : field(Label::Destination, initial.directory);
-	if (directory) {
-		Ui::AddSkip(layout);
-		const auto choose = box->addRow(object_ptr<Ui::LinkButton>(
-			box,
-			Translate(Label::Choose),
-			st::boxLinkButton));
-		choose->setClickedCallback([=] {
-			PickDirectory(
-				box,
-				directory->getLastText(),
-				crl::guard(box, [=](QString path) {
-					directory->setTextWithTags({ path });
-				}));
-		});
-		const auto hint = box->addRow(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
-			box,
-			object_ptr<Ui::FlatLabel>(
-				box,
-				Translate(Label::Inherit),
-				st::boxDividerLabel)));
-		const auto updateHint = [=] {
-			hint->toggle(directory->getLastText().trimmed().isEmpty(), anim::type::instant);
-		};
-		updateHint();
-		directory->changes() | rpl::on_next(updateHint, box->lifetime());
-	}
 	Ui::AddSkip(layout);
 
 	const auto submit = box->addButton(TextFor(Label::Apply), crl::guard(window, [=] {
@@ -223,28 +447,60 @@ void RulesBox(
 		rule.extensions = allow->getLastText().trimmed();
 		rule.excluded = deny->getLastText().trimmed();
 		rule.directory = directory ? directory->getLastText().trimmed() : QString();
+		if (cursor && rule.directory.isEmpty()) {
+			rule.directory = initial.directory;
+		}
 		if (!rule.directory.isEmpty() && !QDir::isAbsolutePath(rule.directory)) {
 			directory->showError();
 			ShowError(window, Translate(Label::PathError));
 			return;
 		}
 
+		const auto interval = (backfill && backfill->checked())
+			? std::make_optional(historyDates())
+			: std::nullopt;
 		auto &service = window->session().mediaArchive();
 		const auto save = crl::guard(box, crl::guard(window, [=] {
 			auto &current = window->session().mediaArchive();
-			if (current.apply([&](Store &store) {
+			auto added = QString();
+			if (!current.apply([&](Store &store) {
+				if (!cursor) {
 					SaveRule(store, scope, generation, defaults, rule);
-			})) {
-				if (!defaults) {
-					current.retireDiscarded();
+					return;
 				}
-				box->closeBox();
-			} else {
+				store.db().transaction([&] {
+					if (!store.source(scope.peer, scope.topic).isEmpty()) {
+						throw std::runtime_error(Translate(Label::StaleSubscription).toStdString());
+					}
+					auto created = rule;
+					if (created.directory == initial.directory) {
+						created.directory = DefaultSubscriptionDirectory(store, scope);
+					}
+					store.subscribe(scope, base::unixtime::now(), *cursor);
+					store.changeRule(scope.peer, scope.topic, created);
+					if (interval) {
+						store.newBatch(scope, interval->first, interval->second);
+					}
+					added = Text(store.source(scope.peer, scope.topic), "generation");
+				});
+			})) {
 				ShowError(window, current.error());
+				return;
+			}
+			if (!defaults) {
+				current.retireDiscarded();
+			}
+			box->closeBox();
+			if (cursor) {
+				current.reconcile();
+				ShowSubscriptionToast(window, scope, added);
+				if (interval) {
+					ShowHistory(window, scope);
+				}
 			}
 		}));
 		try {
-			const auto affected = defaults
+			const auto affected = (defaults || cursor)
 				? 0
 				: service.store()->affectedByRule(scope.peer, scope.topic, rule);
 			if (affected) {
@@ -283,58 +539,25 @@ void HistoryBox(
 		Source scope,
 		QString generation) {
 	SetupBox(box, Label::History);
-	const auto all = box->addRow(object_ptr<Ui::Checkbox>(
-		box,
-		Translate(Label::AllDates),
-		true,
-		st::defaultBoxCheckbox));
-	const auto wrap = box->addRow(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
-		box,
-		object_ptr<Ui::VerticalLayout>(box)), style::margins());
-	const auto dates = wrap->entity();
-	const auto dateRow = [=](Label label, QDate initial) {
-		const auto date = box->lifetime().make_state<rpl::variable<QDate>>(initial);
-		const auto button = dates->add(object_ptr<Ui::SettingsButton>(
-			dates,
-			date->value() | rpl::map([=](QDate value) {
-				return Translate(label)
-					+ u" · "_q
-					+ QLocale().toString(value, QLocale::ShortFormat);
-			}),
-			st::settingsButtonNoIcon));
-		button->setClickedCallback(crl::guard(window, [=] {
-			const auto day = date->current();
-			window->show(Box<Ui::CalendarBox>(Ui::CalendarBoxArgs{
-				.month = day,
-				.highlighted = day,
-				.callback = crl::guard(box, [=](QDate selected, Fn<void()> close) {
-					*date = selected;
-					close();
-				}),
-			}));
-		}));
-		return date;
-	};
-	const auto from = dateRow(Label::From, QDate::currentDate().addDays(-7));
-	const auto to = dateRow(Label::To, QDate::currentDate());
-	all->checkedValue() | rpl::on_next([=](bool wholeHistory) {
-		wrap->toggle(!wholeHistory, anim::type::instant);
-	}, box->lifetime());
+	const auto dates = AddHistoryDates(box, window, box->verticalLayout());
+	AddHistoryBatches(box, window, scope);
 
 	box->addButton(TextFor(Label::Scan), crl::guard(window, [=] {
 		auto &service = window->session().mediaArchive();
-		if (service.apply([&](Store &store) {
+		if (!service.apply([&](Store &store) {
 				if (Text(store.source(scope.peer, scope.topic), "generation")
 					!= generation) {
 					throw std::runtime_error(Translate(Label::StaleSubscription).toStdString());
 				}
-				store.newBatch(
-					scope,
-					all->checked() ? 0 : from->current().startOfDay().toSecsSinceEpoch(),
-					all->checked() ? 0 : to->current().addDays(1).startOfDay().toSecsSinceEpoch());
+				const auto [from, until] = dates();
+				const auto existing = store.db().one(
+					"SELECT id FROM batches WHERE peer=? AND topic=? AND date_from=? "
+					"AND date_until=? AND NOT stopped AND (NOT scanned OR NOT started)",
+					{ scope.peer, scope.topic, from, until });
+				if (existing.isEmpty()) {
+					store.newBatch(scope, from, until);
+				}
 		})) {
-			box->closeBox();
-		} else {
 			ShowError(window, service.error());
 		}
 	}));
@@ -510,7 +733,13 @@ void WithRoot(not_null<Window *> window, Fn<void()> ready) {
 		}));
 }
 
-void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
+namespace {
+
+void OpenRules(
+		not_null<Window *> window,
+		Source scope,
+		bool defaults,
+		std::optional<qint64> cursor) {
 	auto &service = window->session().mediaArchive();
 	if (!service.open()) {
 		ShowError(window, service.error());
@@ -520,7 +749,7 @@ void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
 	auto generation = QString();
 	try {
 		const auto store = service.store();
-		if (defaults) {
+		if (defaults || cursor) {
 			const auto raw = store->setting(u"default_mask"_q);
 			if (!raw.isEmpty()) {
 				initial.mask = raw.toInt();
@@ -529,6 +758,13 @@ void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
 			initial.excluded = store->setting(u"default_excluded"_q);
 			initial.minSize = store->setting(u"default_min"_q).toLongLong();
 			initial.maxSize = store->setting(u"default_max"_q).toLongLong();
+			if (cursor) {
+				if (!store->source(scope.peer, scope.topic).isEmpty()) {
+					OpenRules(window, std::move(scope), false, std::nullopt);
+					return;
+				}
+				initial.directory = DefaultSubscriptionDirectory(*store, scope);
+			}
 		} else {
 			const auto source = store->source(scope.peer, scope.topic);
 			if (source.isEmpty()) {
@@ -547,7 +783,20 @@ void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
 		std::move(scope),
 		defaults,
 		std::move(initial),
-		std::move(generation)));
+		std::move(generation),
+		cursor));
+}
+
+} // namespace
+
+void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
+	OpenRules(window, std::move(scope), defaults, std::nullopt);
+}
+
+void ShowSubscribe(not_null<Window *> window, Source scope, qint64 cursor) {
+	WithRoot(window, crl::guard(window, [=] {
+		OpenRules(window, scope, false, cursor);
+	}));
 }
 
 void ShowHistory(not_null<Window *> window, Source scope) {
