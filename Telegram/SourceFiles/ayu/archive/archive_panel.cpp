@@ -26,6 +26,7 @@
 #include "window/window_session_controller.h"
 
 #include "styles/style_ayu_styles.h"
+#include "styles/style_info.h"
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 #include "styles/style_widgets.h"
@@ -34,7 +35,6 @@
 #include <QtCore/QFileInfo>
 #include <QtCore/QSignalBlocker>
 #include <QtGui/QDesktopServices>
-#include <QtWidgets/QAbstractButton>
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QPushButton>
@@ -923,16 +923,21 @@ void ShowPanel(not_null<Controller *> window, bool downloads, Source focus) {
 		params);
 }
 
-void SetupSummary(not_null<QAbstractButton *> button, not_null<Controller *> window) {
+object_ptr<Ui::SettingsButton> CreateSummaryButton(
+		QWidget *parent,
+		not_null<Controller*> window) {
 	auto &service = window->session().mediaArchive();
-	button->setText(Summary(service));
-	auto life = std::make_shared<rpl::lifetime>();
-	service.changes()
-		| rpl::on_next([=, &service] { button->setText(Summary(service)); }, *life);
-	QObject::connect(button, &QObject::destroyed, [life] { life->destroy(); });
-	QObject::connect(button, &QAbstractButton::clicked, button, crl::guard(window, [=] {
+	auto text = rpl::single(Summary(service)) | rpl::then(
+		service.changes() | rpl::map([&service] { return Summary(service); })
+	) | rpl::distinct_until_changed();
+	auto button = object_ptr<Ui::SettingsButton>(
+		parent,
+		std::move(text),
+		st::infoMainButton);
+	button->setClickedCallback(crl::guard(window, [=] {
 		ShowPanel(window, true);
 	}));
+	return button;
 }
 
 void AddSourceAction(not_null<Controller *> window,

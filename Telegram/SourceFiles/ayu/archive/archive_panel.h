@@ -5,7 +5,6 @@
 
 class HistoryItem;
 class Painter;
-class QAbstractButton;
 class QPushButton;
 class QWidget;
 namespace Info {
@@ -16,6 +15,7 @@ class Thread;
 }
 namespace Ui {
 class PopupMenu;
+class SettingsButton;
 }
 
 namespace Ayu::Archive {
@@ -30,8 +30,9 @@ void AddMediaAction(not_null<Window::SessionController *> window,
 	not_null<Ui::PopupMenu *> menu,
 	const std::vector<FullMsgId> &messages);
 void PaintBadge(Painter &p, not_null<HistoryItem *> item);
-void SetupSummary(not_null<QAbstractButton *> button,
-	not_null<Window::SessionController *> window);
+[[nodiscard]] object_ptr<Ui::SettingsButton> CreateSummaryButton(
+	QWidget *parent,
+	not_null<Window::SessionController*> window);
 void SetupSelectionButton(not_null<QPushButton *> button,
 	not_null<Window::SessionController *> window,
 	rpl::producer<Info::SelectedItems> selected,

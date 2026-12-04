@@ -15,6 +15,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "lang/lang_keys.h"
 #include "styles/style_info.h"
 
+// AyuGram includes
+#include "ayu/archive/archive_panel.h"
+#include "ui/widgets/buttons.h"
+
+
 namespace Info::Downloads {
 
 class EmptyWidget : public Ui::RpWidget {
@@ -85,6 +90,9 @@ InnerWidget::InnerWidget(
 	not_null<Controller*> controller)
 : RpWidget(parent)
 , _controller(controller)
+, _summary(Ayu::Archive::CreateSummaryButton(
+	this,
+	controller->parentController()))
 , _empty(this) {
 	_empty->heightValue(
 	) | rpl::on_next(
@@ -156,6 +164,8 @@ int InnerWidget::resizeGetHeight(int newWidth) {
 	_inResize = true;
 	auto guard = gsl::finally([this] { _inResize = false; });
 
+	_summary->resizeToWidth(newWidth);
+	_summary->moveToLeft(0, 0, newWidth);
 	_list->resizeToWidth(newWidth);
 	_empty->resizeToWidth(newWidth);
 	return recountHeight();
@@ -169,7 +179,7 @@ void InnerWidget::refreshHeight() {
 }
 
 int InnerWidget::recountHeight() {
-	auto top = 0;
+	auto top = _summary->heightNoMargins();
 	auto listHeight = 0;
 	if (_list) {
 		_list->moveToLeft(0, top);
