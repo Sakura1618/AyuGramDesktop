@@ -2,78 +2,472 @@
 
 #include "ayu/archive/archive_service.h"
 #include "ayu/archive/archive_text.h"
+#include "core/file_utilities.h"
 #include "main/main_session.h"
 #include "mainwindow.h"
+#include "ui/boxes/calendar_box.h"
+#include "ui/boxes/confirm_box.h"
+#include "ui/widgets/buttons.h"
+#include "ui/widgets/checkbox.h"
+#include "ui/widgets/discrete_sliders.h"
+#include "ui/widgets/fields/input_field.h"
+#include "ui/widgets/labels.h"
+#include "ui/wrap/slide_wrap.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
 
-#include <QtWidgets/QCheckBox>
-#include <QtWidgets/QDateEdit>
-#include <QtWidgets/QDialog>
-#include <QtWidgets/QDialogButtonBox>
-#include <QtWidgets/QDoubleSpinBox>
-#include <QtWidgets/QFileDialog>
-#include <QtWidgets/QFormLayout>
-#include <QtWidgets/QLabel>
-#include <QtWidgets/QLineEdit>
-#include <QtWidgets/QListWidget>
-#include <QtWidgets/QMessageBox>
-#include <QtWidgets/QPushButton>
-#include <QtWidgets/QTabWidget>
+#include <QtCore/QDir>
+#include <QtCore/QLocale>
+
+#include <cmath>
+
+#include "styles/style_layers.h"
+#include "styles/style_settings.h"
+#include "styles/style_widgets.h"
 
 namespace Ayu::Archive {
 namespace {
 
 using Window = ::Window::SessionController;
+constexpr auto kMiB = qint64(1024) * 1024;
 
-QDialog *Dialog(QWidget *parent, const QString &title) {
-	const auto box = new QDialog(parent);
-	box->setAttribute(Qt::WA_DeleteOnClose);
-	box->setWindowModality(Qt::WindowModal);
-	box->setWindowTitle(title);
-	return box;
+rpl::producer<QString> TextFor(Label label) {
+	return rpl::single(Translate(label));
 }
 
-QDialogButtonBox *Buttons(QDialog *box, QVBoxLayout *layout, const QString &accept) {
-	const auto buttons =
-		new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, box);
-	buttons->button(QDialogButtonBox::Ok)->setText(accept);
-	buttons->button(QDialogButtonBox::Cancel)->setText(Translate(Label::Cancel));
-	layout->addWidget(buttons);
-	QObject::connect(buttons, &QDialogButtonBox::rejected, box, &QDialog::reject);
-	return buttons;
+void SetupBox(not_null<Ui::GenericBox *> box, Label title) {
+	box->setWidth(st::boxWideWidth);
+	box->setTitle(TextFor(title));
+	box->setCloseByOutsideClick(false);
+	box->addTopButton(st::boxTitleClose, [=] { box->closeBox(); });
 }
 
-void ShowError(QWidget *parent, const QString &message) {
-	auto box = new QMessageBox(QMessageBox::Warning,
-		Translate(Label::Title),
-		message,
-		QMessageBox::Ok,
-		parent);
-	box->setTextFormat(Qt::PlainText);
-	box->setAttribute(Qt::WA_DeleteOnClose);
-	box->open();
+void AddCancel(not_null<Ui::GenericBox *> box) {
+	box->addButton(TextFor(Label::Cancel), [=] { box->closeBox(); });
 }
 
-QString MiB(qint64 bytes) {
-	return QString::number(bytes / (1024. * 1024.), 'f', 1) + u" MiB"_q;
+void ShowError(not_null<Window *> window, const QString &message) {
+	window->show(Ui::MakeInformBox(Ui::ConfirmBoxArgs{
+		.text = message,
+		.title = Translate(Label::Title),
+	}));
+}
+
+QLocale SizeLocale() {
+	auto result = QLocale();
+	result.setNumberOptions(QLocale::OmitGroupSeparator | QLocale::RejectGroupSeparator);
+	return result;
+}
+
+QString FormatMiB(qint64 bytes) {
+	return SizeLocale().toString(
+		double(bytes) / kMiB,
+		'f',
+		bytes % kMiB ? 7 : 0);
+}
+
+std::optional<qint64> ParseMiB(const QString &input) {
+	const auto text = input.trimmed();
+	if (text.isEmpty()) {
+		return 0;
+	}
+	auto ok = false;
+	auto value = SizeLocale().toDouble(text, &ok);
+	if (!ok) {
+		value = text.toDouble(&ok);
+	}
+	if (!ok || !std::isfinite(value) || value < 0 || value > 1024. * 1024. * 1024.) {
+		return std::nullopt;
+	}
+	return qRound64(value * kMiB);
+}
+
+QString ProgressMiB(qint64 bytes) {
+	return QString::number(double(bytes) / kMiB, 'f', 1) + u" MiB"_q;
+}
+
+void SaveRule(
+		Store &store,
+		const Source &scope,
+		const QString &generation,
+		bool defaults,
+		const Rule &rule) {
+	if (defaults) {
+		store.db().transaction([&] {
+			store.setSetting(u"default_mask"_q, QString::number(rule.mask));
+			store.setSetting(u"default_extensions"_q, rule.extensions);
+			store.setSetting(u"default_excluded"_q, rule.excluded);
+			store.setSetting(u"default_min"_q, QString::number(rule.minSize));
+			store.setSetting(u"default_max"_q, QString::number(rule.maxSize));
+		});
+		return;
+	}
+	if (Text(store.source(scope.peer, scope.topic), "generation") != generation) {
+		throw std::runtime_error(Translate(Label::StaleSubscription).toStdString());
+	}
+	store.changeRule(scope.peer, scope.topic, rule);
+}
+
+void RulesBox(
+		not_null<Ui::GenericBox *> box,
+		not_null<Window *> window,
+		Source scope,
+		bool defaults,
+		Rule initial,
+		QString generation) {
+	SetupBox(box, defaults ? Label::DefaultScope : Label::Rules);
+	const auto layout = box->verticalLayout();
+	if (!defaults) {
+		box->addRow(object_ptr<Ui::FlatLabel>(
+			box,
+			scope.peerName + (scope.topic ? u" · #"_q + scope.topicName : QString()),
+			st::boxLabel));
+		Ui::AddSkip(layout);
+	}
+	constexpr auto categories = std::array{
+		std::pair{ Photo, Label::Photos },
+		std::pair{ Video, Label::Videos },
+		std::pair{ File, Label::Files },
+		std::pair{ Animation, Label::GIFs },
+		std::pair{ Sticker, Label::Stickers },
+		std::pair{ Voice, Label::Voices },
+		std::pair{ RoundVideo, Label::Rounds },
+		std::pair{ Music, Label::Music },
+	};
+	auto checks = std::array<Ui::Checkbox *, categories.size()>();
+	for (auto i = size_t(0); i != categories.size(); ++i) {
+		const auto [kind, label] = categories[i];
+		checks[i] = box->addRow(object_ptr<Ui::Checkbox>(
+			box,
+			Translate(label),
+			(initial.mask & kind) != 0,
+			st::defaultBoxCheckbox));
+	}
+	const auto field = [&](Label label, const QString &value) {
+		return box->addRow(object_ptr<Ui::InputField>(
+			box,
+			st::defaultInputField,
+			Ui::InputField::Mode::SingleLine,
+			TextFor(label),
+			value));
+	};
+	const auto allow = field(Label::Extensions, initial.extensions);
+	const auto deny = field(Label::Exclude, initial.excluded);
+	const auto min = field(Label::Min, FormatMiB(initial.minSize));
+	const auto max = field(Label::Max, FormatMiB(initial.maxSize));
+	min->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
+	max->setInputMethodHints(Qt::ImhFormattedNumbersOnly);
+
+	const auto directory = defaults ? nullptr : field(Label::Destination, initial.directory);
+	if (directory) {
+		Ui::AddSkip(layout);
+		const auto choose = box->addRow(object_ptr<Ui::LinkButton>(
+			box,
+			Translate(Label::Choose),
+			st::boxLinkButton));
+		choose->setClickedCallback([=] {
+			PickDirectory(
+				box,
+				directory->getLastText(),
+				crl::guard(box, [=](QString path) {
+					directory->setTextWithTags({ path });
+				}));
+		});
+		const auto hint = box->addRow(object_ptr<Ui::SlideWrap<Ui::FlatLabel>>(
+			box,
+			object_ptr<Ui::FlatLabel>(
+				box,
+				Translate(Label::Inherit),
+				st::boxDividerLabel)));
+		const auto updateHint = [=] {
+			hint->toggle(directory->getLastText().trimmed().isEmpty(), anim::type::instant);
+		};
+		updateHint();
+		directory->changes() | rpl::on_next(updateHint, box->lifetime());
+	}
+	Ui::AddSkip(layout);
+
+	const auto submit = box->addButton(TextFor(Label::Apply), crl::guard(window, [=] {
+		auto rule = initial;
+		rule.mask = 0;
+		for (auto i = size_t(0); i != categories.size(); ++i) {
+			if (checks[i]->checked()) {
+				rule.mask |= categories[i].first;
+			}
+		}
+		const auto minimum = ParseMiB(min->getLastText());
+		if (!minimum) {
+			min->showError();
+			box->scrollToWidget(min);
+			return;
+		}
+		const auto maximum = ParseMiB(max->getLastText());
+		if (!maximum || (*maximum && *minimum > *maximum)) {
+			max->showError();
+			box->scrollToWidget(max);
+			return;
+		}
+		rule.minSize = *minimum;
+		rule.maxSize = *maximum;
+		rule.extensions = allow->getLastText().trimmed();
+		rule.excluded = deny->getLastText().trimmed();
+		rule.directory = directory ? directory->getLastText().trimmed() : QString();
+		if (!rule.directory.isEmpty() && !QDir::isAbsolutePath(rule.directory)) {
+			directory->showError();
+			ShowError(window, Translate(Label::PathError));
+			return;
+		}
+
+		auto &service = window->session().mediaArchive();
+		const auto save = crl::guard(box, crl::guard(window, [=] {
+			auto &current = window->session().mediaArchive();
+			if (current.apply([&](Store &store) {
+					SaveRule(store, scope, generation, defaults, rule);
+			})) {
+				if (!defaults) {
+					current.retireDiscarded();
+				}
+				box->closeBox();
+			} else {
+				ShowError(window, current.error());
+			}
+		}));
+		try {
+			const auto affected = defaults
+				? 0
+				: service.store()->affectedByRule(scope.peer, scope.topic, rule);
+			if (affected) {
+				window->show(Ui::MakeConfirmBox({
+					.text = Translate(Label::ConfirmRule).arg(affected),
+					.confirmed = [=](Fn<void()> close) {
+						close();
+						save();
+					},
+					.confirmText = Translate(Label::Apply),
+					.cancelText = Translate(Label::Cancel),
+					.title = Translate(Label::Rules),
+				}));
+			} else {
+				save();
+			}
+		} catch (const std::exception &e) {
+			ShowError(window, QString::fromUtf8(e.what()));
+		}
+	}));
+	for (const auto input : { allow, deny, min, max, directory }) {
+		if (input) {
+			input->submits() | rpl::on_next([=](Qt::KeyboardModifiers modifiers) {
+				if (submit) {
+					submit->clicked(modifiers, Qt::LeftButton);
+				}
+			}, box->lifetime());
+		}
+	}
+	AddCancel(box);
+}
+
+void HistoryBox(
+		not_null<Ui::GenericBox *> box,
+		not_null<Window *> window,
+		Source scope,
+		QString generation) {
+	SetupBox(box, Label::History);
+	const auto all = box->addRow(object_ptr<Ui::Checkbox>(
+		box,
+		Translate(Label::AllDates),
+		true,
+		st::defaultBoxCheckbox));
+	const auto wrap = box->addRow(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+		box,
+		object_ptr<Ui::VerticalLayout>(box)), style::margins());
+	const auto dates = wrap->entity();
+	const auto dateRow = [=](Label label, QDate initial) {
+		const auto date = box->lifetime().make_state<rpl::variable<QDate>>(initial);
+		const auto button = dates->add(object_ptr<Ui::SettingsButton>(
+			dates,
+			date->value() | rpl::map([=](QDate value) {
+				return Translate(label)
+					+ u" · "_q
+					+ QLocale().toString(value, QLocale::ShortFormat);
+			}),
+			st::settingsButtonNoIcon));
+		button->setClickedCallback(crl::guard(window, [=] {
+			const auto day = date->current();
+			window->show(Box<Ui::CalendarBox>(Ui::CalendarBoxArgs{
+				.month = day,
+				.highlighted = day,
+				.callback = crl::guard(box, [=](QDate selected, Fn<void()> close) {
+					*date = selected;
+					close();
+				}),
+			}));
+		}));
+		return date;
+	};
+	const auto from = dateRow(Label::From, QDate::currentDate().addDays(-7));
+	const auto to = dateRow(Label::To, QDate::currentDate());
+	all->checkedValue() | rpl::on_next([=](bool wholeHistory) {
+		wrap->toggle(!wholeHistory, anim::type::instant);
+	}, box->lifetime());
+
+	box->addButton(TextFor(Label::Scan), crl::guard(window, [=] {
+		auto &service = window->session().mediaArchive();
+		if (service.apply([&](Store &store) {
+				if (Text(store.source(scope.peer, scope.topic), "generation")
+					!= generation) {
+					throw std::runtime_error(Translate(Label::StaleSubscription).toStdString());
+				}
+				store.newBatch(
+					scope,
+					all->checked() ? 0 : from->current().startOfDay().toSecsSinceEpoch(),
+					all->checked() ? 0 : to->current().addDays(1).startOfDay().toSecsSinceEpoch());
+		})) {
+			box->closeBox();
+		} else {
+			ShowError(window, service.error());
+		}
+	}));
+	AddCancel(box);
+}
+
+struct LegacyChoice {
+	qint64 id = 0;
+	not_null<Ui::Checkbox *> checkbox;
+};
+
+QSet<qint64> Checked(const std::vector<LegacyChoice> &choices) {
+	auto result = QSet<qint64>();
+	for (const auto &choice : choices) {
+		if (!choice.checkbox->isDisabled() && choice.checkbox->checked()) {
+			result.insert(choice.id);
+		}
+	}
+	return result;
+}
+
+void ImportBox(
+		not_null<Ui::GenericBox *> box,
+		not_null<Window *> window,
+		QString path,
+		std::shared_ptr<LegacyPreview> preview) {
+	SetupBox(box, Label::Import);
+	const auto addNote = [](
+			not_null<Ui::VerticalLayout *> layout,
+			const QString &message) {
+		layout->add(
+			object_ptr<Ui::FlatLabel>(layout, message, st::boxLabel),
+			st::boxRowPadding);
+	};
+	const auto layout = box->verticalLayout();
+	addNote(layout, Translate(Label::LegacyCount).arg(preview->completed));
+	if (preview->unresolved) {
+		addNote(layout, Translate(Label::Unresolved).arg(preview->unresolved));
+	}
+	Ui::AddSkip(layout);
+	const auto tabs = box->addRow(object_ptr<Ui::SettingsSlider>(box, st::settingsSlider));
+	tabs->setSections(std::vector<QString>{
+		Translate(Label::Subs),
+		Translate(Label::Jobs),
+	});
+	Ui::AddSkip(layout);
+	const auto addTab = [&] {
+		return box->addRow(object_ptr<Ui::SlideWrap<Ui::VerticalLayout>>(
+			box,
+			object_ptr<Ui::VerticalLayout>(box)), style::margins());
+	};
+	const auto sources = addTab();
+	const auto jobs = addTab();
+	jobs->hide(anim::type::instant);
+	tabs->sectionActivated() | rpl::on_next([=](int index) {
+		sources->toggle(index == 0, anim::type::instant);
+		jobs->toggle(index == 1, anim::type::instant);
+	}, box->lifetime());
+
+	const auto addChoice = [](
+			not_null<Ui::VerticalLayout *> layout,
+			const QString &text,
+			const QString &details,
+			bool enabled = true) {
+		const auto check = layout->add(object_ptr<Ui::Checkbox>(
+			layout,
+			text + u"\n"_q + details,
+			false,
+			st::defaultBoxCheckbox), st::boxRowPadding);
+		check->setAllowTextLines(3);
+		check->setDisabled(!enabled);
+		return check;
+	};
+	auto subscriptions = std::vector<LegacyChoice>();
+	for (const auto &source : preview->sources) {
+		const auto unsupported = Number(source, "is_forum") && !Number(source, "topic_id");
+		const auto cursor = Number(source, "cursor");
+		const auto details = unsupported
+			? Translate(Label::LegacyForum)
+			: cursor
+			? Translate(Label::LegacyCursor).arg(cursor)
+			: Translate(Label::LegacyNow);
+		subscriptions.push_back({
+			Number(source, "id"),
+			addChoice(sources->entity(), SourceName(source), details, !unsupported),
+		});
+	}
+	addNote(jobs->entity(), Translate(Label::LegacyJobs));
+	auto pending = std::vector<LegacyChoice>();
+	for (const auto &job : preview->pending) {
+		pending.push_back({
+			Number(job, "id"),
+			addChoice(
+				jobs->entity(),
+				Text(job, "name") + u" · "_q + SourceName(job),
+				Translate(Label::Progress).arg(
+					ProgressMiB(Number(job, "downloaded_bytes")),
+					ProgressMiB(Number(job, "total_bytes")))),
+		});
+	}
+	Ui::AddSkip(layout);
+
+	const auto session = &window->session();
+	const auto account = qint64(session->userId().bare);
+	const auto confirm = box->addButton(TextFor(Label::ImportDo));
+	confirm->setClickedCallback(crl::guard(window, [=,
+			subscriptions = std::move(subscriptions),
+			pending = std::move(pending)] {
+		const auto selected = Checked(subscriptions);
+		const auto restart = Checked(pending);
+		const auto weak = base::make_weak(box);
+		const auto weakWindow = base::make_weak(window);
+		confirm->setDisabled(true);
+		box->showLoading(true);
+		session->mediaArchive().background(
+			[=](Store &store) {
+				ImportLegacy(store, path, account, selected, restart, false, LegacyPeer);
+			},
+			crl::guard(session, [=](QString error) {
+				if (error.isEmpty()) {
+					session->mediaArchive().reconcile();
+					if (weak) {
+						weak->closeBox();
+					}
+				} else if (weak && weakWindow) {
+					confirm->setDisabled(false);
+					weak->showLoading(false);
+					ShowError(weakWindow.get(), error);
+				}
+			}));
+	}));
+	AddCancel(box);
 }
 
 } // namespace
 
 void PickDirectory(QWidget *parent, const QString &initial, Fn<void(QString)> callback) {
-	const auto chooser = new QFileDialog(parent, Translate(Label::PickRoot), initial);
-	chooser->setAttribute(Qt::WA_DeleteOnClose);
-	chooser->setFileMode(QFileDialog::Directory);
-	chooser->setOption(QFileDialog::ShowDirsOnly);
-	QObject::connect(chooser,
-		&QFileDialog::fileSelected,
-		chooser,
-		[callback = std::move(callback)](const QString &path) {
-			if (!path.isEmpty()) {
-				callback(QDir::cleanPath(path));
-			}
+	FileDialog::GetFolder(
+		parent,
+		Translate(Label::PickRoot),
+		initial,
+		[callback = std::move(callback)](QString path) {
+			callback(QDir::cleanPath(path));
 		});
-	chooser->open();
 }
 
 void WithRoot(not_null<Window *> window, Fn<void()> ready) {
@@ -83,8 +477,7 @@ void WithRoot(not_null<Window *> window, Fn<void()> ready) {
 		return;
 	}
 	try {
-		const auto root = service.store()->setting(u"root"_q);
-		if (!root.isEmpty()) {
+		if (!service.store()->setting(u"root"_q).isEmpty()) {
 			ready();
 			return;
 		}
@@ -92,365 +485,102 @@ void WithRoot(not_null<Window *> window, Fn<void()> ready) {
 		window->showToast(QString::fromUtf8(e.what()));
 		return;
 	}
-	PickDirectory(window->widget(),
+	PickDirectory(
+		window->widget(),
 		{},
 		crl::guard(window, [=, ready = std::move(ready)](QString path) {
-			if (window->session().mediaArchive().apply(
-					[&](Store &store) { store.setSetting(u"root"_q, path); })) {
+			if (window->session().mediaArchive().apply([&](Store &store) {
+					store.setSetting(u"root"_q, path);
+			})) {
 				ready();
 			}
 		}));
 }
 
-void ShowRules(QWidget *parent,
-	not_null<Main::Session *> session,
-	Source scope,
-	bool defaults) {
-	auto &svc = session->mediaArchive();
-	if (!svc.open()) {
-		ShowError(parent, svc.error());
+void ShowRules(not_null<Window *> window, Source scope, bool defaults) {
+	auto &service = window->session().mediaArchive();
+	if (!service.open()) {
+		ShowError(window, service.error());
 		return;
 	}
 	auto initial = Rule();
 	auto generation = QString();
 	try {
+		const auto store = service.store();
 		if (defaults) {
-			const auto raw = svc.store()->setting(u"default_mask"_q);
+			const auto raw = store->setting(u"default_mask"_q);
 			if (!raw.isEmpty()) {
 				initial.mask = raw.toInt();
 			}
-			initial.extensions = svc.store()->setting(u"default_extensions"_q);
-			initial.excluded = svc.store()->setting(u"default_excluded"_q);
-			initial.minSize = svc.store()->setting(u"default_min"_q).toLongLong();
-			initial.maxSize = svc.store()->setting(u"default_max"_q).toLongLong();
+			initial.extensions = store->setting(u"default_extensions"_q);
+			initial.excluded = store->setting(u"default_excluded"_q);
+			initial.minSize = store->setting(u"default_min"_q).toLongLong();
+			initial.maxSize = store->setting(u"default_max"_q).toLongLong();
 		} else {
-			const auto s = svc.store()->source(scope.peer, scope.topic);
-			if (s.isEmpty()) {
+			const auto source = store->source(scope.peer, scope.topic);
+			if (source.isEmpty()) {
 				return;
 			}
-			initial = ReadRule(s);
-			generation = Text(s, "generation");
+			initial = ReadRule(source);
+			generation = Text(source, "generation");
 		}
 	} catch (const std::exception &e) {
-		ShowError(parent, QString::fromUtf8(e.what()));
+		ShowError(window, QString::fromUtf8(e.what()));
 		return;
 	}
-	const auto box =
-		Dialog(parent, defaults ? Translate(Label::DefaultScope) : Translate(Label::Rules));
-	const auto layout = new QVBoxLayout(box);
-	if (!defaults) {
-		const auto title = new QLabel(scope.peerName
-				+ (scope.topic ? u" · #"_q + scope.topicName : QString()),
-			box);
-		title->setTextFormat(Qt::PlainText);
-		layout->addWidget(title);
-	}
-	const auto grid = new QGridLayout();
-	layout->addLayout(grid);
-	std::vector<std::pair<int, QCheckBox *>> kinds;
-	const auto labels = std::array{Label::Photos,
-		Label::Videos,
-		Label::Files,
-		Label::GIFs,
-		Label::Stickers,
-		Label::Voices,
-		Label::Rounds,
-		Label::Music};
-	for (auto i = 0; i != int(labels.size()); ++i) {
-		const auto bit = 1 << i;
-		const auto button = new QCheckBox(Translate(labels[i]), box);
-		button->setChecked((initial.mask & bit) != 0);
-		grid->addWidget(button, i / 2, i % 2);
-		kinds.emplace_back(bit, button);
-	}
-	const auto form = new QFormLayout();
-	form->setRowWrapPolicy(QFormLayout::WrapLongRows);
-	layout->addLayout(form);
-	const auto allow = new QLineEdit(initial.extensions, box);
-	const auto deny = new QLineEdit(initial.excluded, box);
-	form->addRow(Translate(Label::Extensions), allow);
-	form->addRow(Translate(Label::Exclude), deny);
-	const auto sizeField = [&](Label label, qint64 bytes) {
-		const auto edit = new QDoubleSpinBox(box);
-		edit->setRange(0, 1024. * 1024. * 1024.);
-		edit->setDecimals(6);
-		edit->setValue(double(bytes) / 1048576.);
-		form->addRow(Translate(label), edit);
-		return edit;
-	};
-	const auto min = sizeField(Label::Min, initial.minSize);
-	const auto max = sizeField(Label::Max, initial.maxSize);
-	const auto directory = new QLineEdit(initial.directory, box);
-	if (!defaults) {
-		const auto path = new QHBoxLayout();
-		directory->setPlaceholderText(Translate(Label::Inherit));
-		path->addWidget(directory);
-		const auto browse = new QPushButton(Translate(Label::Choose), box);
-		path->addWidget(browse);
-		QObject::connect(browse, &QPushButton::clicked, box, [=] {
-			PickDirectory(box, directory->text(), [=](QString folder) {
-				directory->setText(folder);
-			});
-		});
-		form->addRow(Translate(Label::Destination), path);
-	} else {
-		directory->hide();
-	}
-	const auto buttons = Buttons(box, layout, Translate(Label::Apply));
-	QObject::connect(buttons, &QDialogButtonBox::accepted, box, crl::guard(session, [=] {
-		auto rule = initial;
-		rule.mask = 0;
-		for (const auto &[bit, check] : kinds) {
-			if (check->isChecked()) {
-				rule.mask |= bit;
-			}
-		}
-		rule.extensions = allow->text().trimmed();
-		rule.excluded = deny->text().trimmed();
-		rule.minSize = qRound64(min->value() * 1048576.);
-		rule.maxSize = qRound64(max->value() * 1048576.);
-		rule.directory = directory->text().trimmed();
-		if (!rule.directory.isEmpty() && !QDir::isAbsolutePath(rule.directory)) {
-			ShowError(box, Translate(Label::PathError));
-			return;
-		}
-		auto &service = session->mediaArchive();
-		const auto save = [=] {
-			const auto ok = session->mediaArchive().apply([&](Store &store) {
-				if (defaults) {
-					if (rule.maxSize && rule.minSize > rule.maxSize) {
-						throw std::invalid_argument("Invalid archive size range.");
-					}
-					store.db().transaction([&] {
-						store.setSetting(u"default_mask"_q, QString::number(rule.mask));
-						store.setSetting(u"default_extensions"_q, rule.extensions);
-						store.setSetting(u"default_excluded"_q, rule.excluded);
-						store.setSetting(u"default_min"_q, QString::number(rule.minSize));
-						store.setSetting(u"default_max"_q, QString::number(rule.maxSize));
-					});
-				} else {
-					if (Text(store.source(scope.peer, scope.topic), "generation")
-						!= generation) {
-						throw std::runtime_error(
-							Translate(Label::StaleSubscription).toStdString());
-					}
-					store.changeRule(scope.peer, scope.topic, rule);
-				}
-			});
-			if (ok) {
-				if (!defaults) {
-					session->mediaArchive().retireDiscarded();
-				}
-				box->accept();
-			} else {
-				ShowError(box, session->mediaArchive().error());
-			}
-		};
-		try {
-			const auto count = defaults
-				? 0
-				: service.store()->affectedByRule(scope.peer, scope.topic, rule);
-			if (count) {
-				const auto confirm = new QMessageBox(QMessageBox::Question,
-					Translate(Label::Rules),
-					Translate(Label::ConfirmRule).arg(count),
-					QMessageBox::Ok | QMessageBox::Cancel,
-					box);
-				confirm->setAttribute(Qt::WA_DeleteOnClose);
-				QObject::connect(confirm,
-					&QDialog::finished,
-					box,
-					crl::guard(session, [=](int result) {
-						if (result == QMessageBox::Ok) {
-							save();
-						}
-					}));
-				confirm->open();
-			} else {
-				save();
-			}
-		} catch (const std::exception &e) {
-			ShowError(box, QString::fromUtf8(e.what()));
-		}
-	}));
-	box->open();
+	window->show(Box(
+		RulesBox,
+		window,
+		std::move(scope),
+		defaults,
+		std::move(initial),
+		std::move(generation)));
 }
 
-void ShowHistory(QWidget *parent, not_null<Main::Session *> session, Source scope) {
+void ShowHistory(not_null<Window *> window, Source scope) {
+	auto &service = window->session().mediaArchive();
+	if (!service.open()) {
+		ShowError(window, service.error());
+		return;
+	}
 	auto generation = QString();
 	try {
-		generation = Text(session->mediaArchive().store()->source(scope.peer, scope.topic),
-			"generation");
+		generation = Text(service.store()->source(scope.peer, scope.topic), "generation");
 	} catch (const std::exception &e) {
-		ShowError(parent, QString::fromUtf8(e.what()));
+		ShowError(window, QString::fromUtf8(e.what()));
 		return;
 	}
 	if (generation.isEmpty()) {
-		ShowError(parent, Translate(Label::StaleSubscription));
+		ShowError(window, Translate(Label::StaleSubscription));
 		return;
 	}
-	const auto box = Dialog(parent, Translate(Label::History));
-	const auto layout = new QVBoxLayout(box);
-	const auto all = new QCheckBox(Translate(Label::AllDates), box);
-	all->setChecked(true);
-	layout->addWidget(all);
-	const auto form = new QFormLayout();
-	layout->addLayout(form);
-	const auto date = [&](Label label, QDate day) {
-		const auto edit = new QDateEdit(day, box);
-		edit->setCalendarPopup(true);
-		edit->setEnabled(false);
-		QObject::connect(all, &QCheckBox::toggled, edit, &QWidget::setDisabled);
-		form->addRow(Translate(label), edit);
-		return edit;
-	};
-	const auto from = date(Label::From, QDate::currentDate().addDays(-7));
-	const auto to = date(Label::To, QDate::currentDate());
-	const auto buttons = Buttons(box, layout, Translate(Label::Scan));
-	QObject::connect(buttons, &QDialogButtonBox::accepted, box, crl::guard(session, [=] {
-		auto &service = session->mediaArchive();
-		if (service.apply([&](Store &store) {
-				if (Text(store.source(scope.peer, scope.topic), "generation")
-					!= generation) {
-					throw std::runtime_error(
-						Translate(Label::StaleSubscription).toStdString());
-				}
-				store.newBatch(scope,
-					all->isChecked() ? 0 : from->date().startOfDay().toSecsSinceEpoch(),
-					all->isChecked()
-						? 0
-						: to->date().addDays(1).startOfDay().toSecsSinceEpoch());
-			})) {
-			box->accept();
-		} else {
-			ShowError(box, service.error());
-		}
-	}));
-	box->open();
+	window->show(Box(HistoryBox, window, std::move(scope), std::move(generation)));
 }
 
-namespace {
-
-void PresentLegacyChoice(QWidget *parent,
-	not_null<Main::Session *> session,
-	const QString &path,
-	const LegacyPreview &preview) {
-	const auto account = qint64(session->userId().bare);
-	const auto box = Dialog(parent, Translate(Label::Import));
-	const auto layout = new QVBoxLayout(box);
-	layout->addWidget(
-		new QLabel(Translate(Label::LegacyCount).arg(preview.completed), box));
-	if (preview.unresolved) {
-		const auto warn =
-			new QLabel(Translate(Label::Unresolved).arg(preview.unresolved), box);
-		warn->setWordWrap(true);
-		layout->addWidget(warn);
-	}
-	const auto tabs = new QTabWidget(box);
-	layout->addWidget(tabs);
-	const auto subs = new QListWidget(tabs);
-	const auto jobs = new QListWidget(tabs);
-	tabs->addTab(subs, Translate(Label::Subs));
-	const auto jobPage = new QWidget(tabs);
-	const auto jobLayout = new QVBoxLayout(jobPage);
-	const auto hint = new QLabel(Translate(Label::LegacyJobs), jobPage);
-	hint->setWordWrap(true);
-	jobLayout->addWidget(hint);
-	jobLayout->addWidget(jobs);
-	tabs->addTab(jobPage, Translate(Label::Jobs));
-	for (const auto &s : preview.sources) {
-		const auto unsupported = Number(s, "is_forum") && !Number(s, "topic_id");
-		const auto cursor = Number(s, "cursor");
-		const auto row = new QListWidgetItem(SourceName(s) + '\n'
-				+ (unsupported	 ? Translate(Label::LegacyForum)
-						: cursor ? Translate(Label::LegacyCursor).arg(cursor)
-								 : Translate(Label::LegacyNow)),
-			subs);
-		row->setData(Qt::UserRole, Number(s, "id"));
-		row->setCheckState(Qt::Unchecked);
-		if (unsupported) {
-			row->setFlags(Qt::NoItemFlags);
-		}
-	}
-	for (const auto &j : preview.pending) {
-		const auto row = new QListWidgetItem(Text(j, "name") + u" · "_q + SourceName(j)
-				+ '\n'
-				+ Translate(Label::Progress)
-					.arg(MiB(Number(j, "downloaded_bytes")), MiB(Number(j, "total_bytes"))),
-			jobs);
-		row->setData(Qt::UserRole, Number(j, "id"));
-		row->setCheckState(Qt::Unchecked);
-	}
-	const auto buttons = Buttons(box, layout, Translate(Label::ImportDo));
-	QObject::connect(buttons, &QDialogButtonBox::accepted, box, crl::guard(session, [=] {
-		const auto checked = [](QListWidget *list) {
-			auto ids = QSet<qint64>();
-			for (auto i = 0; i < list->count(); ++i) {
-				const auto row = list->item(i);
-				if (row->checkState() == Qt::Checked) {
-					ids.insert(row->data(Qt::UserRole).toLongLong());
-				}
-			}
-			return ids;
-		};
-		auto &service = session->mediaArchive();
-		const auto selected = checked(subs);
-		const auto take = checked(jobs);
-		const auto guard = QPointer<QDialog>(box);
-		buttons->setEnabled(false);
-		service.background(
-			[=](Store &store) {
-				ImportLegacy(store, path, account, selected, take, false, LegacyPeer);
-			},
-			crl::guard(session, [=](QString error) {
-				if (error.isEmpty()) {
-					session->mediaArchive().reconcile();
-				}
-				if (!guard) {
-					return;
-				}
-				if (error.isEmpty()) {
-					guard->accept();
-				} else {
-					buttons->setEnabled(true);
-					ShowError(guard, error);
+void ShowImport(not_null<Window *> window, const QString &path) {
+	if (path.isEmpty()) {
+		FileDialog::GetOpenPath(
+			window->widget().get(),
+			Translate(Label::Import),
+			u"SQLite (*.db *.sqlite *.sqlite3);;"_q + FileDialog::AllFilesFilter(),
+			crl::guard(window, [=](FileDialog::OpenResult &&result) {
+				if (!result.paths.isEmpty()) {
+					ShowImport(window, result.paths.front());
 				}
 			}));
-	}));
-	box->open();
-}
-
-} // namespace
-
-void ShowImport(QWidget *parent, not_null<Main::Session *> session) {
-	const auto chooser = new QFileDialog(parent, Translate(Label::Import));
-	chooser->setAttribute(Qt::WA_DeleteOnClose);
-	chooser->setFileMode(QFileDialog::ExistingFile);
-	chooser->setNameFilter(u"SQLite (*.db *.sqlite *.sqlite3);;All files (*)"_q);
-	QObject::connect(chooser,
-		&QFileDialog::fileSelected,
-		chooser,
-		crl::guard(session, [=](const QString &path) {
-			if (path.isEmpty()) {
-				return;
+		return;
+	}
+	const auto preview = std::make_shared<LegacyPreview>();
+	const auto account = qint64(window->session().userId().bare);
+	window->session().mediaArchive().background(
+		[=](Store &) { *preview = InspectLegacy(path, account); },
+		crl::guard(window, [=](QString error) {
+			if (error.isEmpty()) {
+				window->show(Box(ImportBox, window, path, preview));
+			} else {
+				ShowError(window, error);
 			}
-			const auto preview = std::make_shared<LegacyPreview>();
-			const auto account = qint64(session->userId().bare);
-			const auto guard = QPointer<QWidget>(parent);
-			session->mediaArchive().background(
-				[=](Store &) { *preview = InspectLegacy(path, account); },
-				crl::guard(session, [=](QString error) {
-					if (!guard) {
-						return;
-					}
-					if (error.isEmpty()) {
-						PresentLegacyChoice(guard, session, path, *preview);
-					} else {
-						ShowError(guard, error);
-					}
-				}));
 		}));
-	chooser->open();
 }
 
 } // namespace Ayu::Archive

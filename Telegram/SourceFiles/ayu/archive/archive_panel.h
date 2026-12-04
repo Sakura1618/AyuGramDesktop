@@ -14,9 +14,6 @@ struct SelectedItems;
 namespace Data {
 class Thread;
 }
-namespace Main {
-class Session;
-}
 namespace Ui {
 class PopupMenu;
 }
@@ -40,12 +37,14 @@ void SetupSelectionButton(not_null<QPushButton *> button,
 	rpl::producer<Info::SelectedItems> selected,
 	Fn<void(bool)> visible,
 	rpl::lifetime &lifetime);
-void ShowRules(QWidget *parent,
-	not_null<Main::Session *> session,
-	Source scope,
-	bool defaults = false);
-void ShowHistory(QWidget *parent, not_null<Main::Session *> session, Source scope);
-void ShowImport(QWidget *parent, not_null<Main::Session *> session);
+void ShowRules(
+		not_null<Window::SessionController *> window,
+		Source scope,
+		bool defaults = false);
+void ShowHistory(not_null<Window::SessionController *> window, Source scope);
+void ShowImport(
+		not_null<Window::SessionController *> window,
+		const QString &path = {});
 void WithRoot(not_null<Window::SessionController *> window, Fn<void()> ready);
 void PickDirectory(QWidget *parent, const QString &initial, Fn<void(QString)> callback);
 
