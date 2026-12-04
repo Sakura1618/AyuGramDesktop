@@ -124,3 +124,10 @@ ayuServiceTimeBadgeVerticalPadding: 2px;
 ayuServiceTimeBadgeGap: 8px;
 ayuServiceTimeBadgeTrailingInset: 3px;
 ayuServiceTimeBadgeLastLineWidthAdd: 9px;
+
+ayuArchiveBadgeSize: 19px;
+ayuArchiveBadgeSkip: 4px;
+ayuArchiveRowHeight: 62px;
+ayuArchiveRowPadding: 9px;
+ayuArchiveTrackHeight: 3px;
+ayuArchiveRowIconSize: 34px;

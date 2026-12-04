@@ -22,6 +22,12 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include "styles/style_layers.h"
 #include "styles/style_menu_icons.h"
 
+#include <QtWidgets/QPushButton>
+
+// AyuGram includes
+#include "ayu/archive/archive_panel.h"
+
+
 namespace Info::Downloads {
 
 Memento::Memento(not_null<Controller*> controller)
@@ -57,6 +63,15 @@ Widget::Widget(
 		this,
 		controller));
 	_inner->setScrollHeightValue(scrollHeightValue());
+	const auto summary = new QPushButton(this);
+	Ayu::Archive::SetupSummary(summary, controller->parentController());
+	const auto height = summary->sizeHint().height();
+	setScrollTopSkip(height);
+	widthValue() | rpl::on_next([=](int width) {
+		summary->setGeometry(0, 0, width, height);
+	}, lifetime());
+	summary->show();
+	summary->raise();
 	_inner->scrollToRequests(
 	) | rpl::on_next([this](Ui::ScrollToRequest request) {
 		scrollTo(request);

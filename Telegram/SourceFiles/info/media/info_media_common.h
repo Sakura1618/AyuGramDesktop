@@ -63,6 +63,7 @@ struct ListContext {
 	Ui::RowsScrollCache *scrollCache = nullptr;
 	const BaseLayout *hoveredItem = nullptr;
 	style::color bg;
+	bool archiveBadges = false;
 };
 
 struct ListScrollTopState {

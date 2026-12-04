@@ -67,6 +67,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #endif // TDESKTOP_DISABLE_SPELLCHECK
 
 // AyuGram includes
+#include "ayu/archive/archive_service.h"
 #include "ayu/ayu_settings.h"
 #include "api/api_blocked_peers.h"
 
@@ -309,6 +310,7 @@ Session::Session(
 	_api->requestNotifySettings(MTP_inputNotifyBroadcasts());
 
 	Core::App().downloadManager().trackSession(this);
+	_mediaArchive = std::make_unique<Ayu::Archive::Service>(this);
 
 	appConfig().value(
 	) | rpl::on_next([=] {
@@ -354,12 +356,14 @@ QByteArray Session::validTmpPassword() const {
 
 // Can be called only right before ~Session.
 void Session::finishLogout() {
+	_mediaArchive.reset();
 	unlockTerms();
 	data().clear();
 	data().clearLocalStorage();
 }
 
 Session::~Session() {
+	_mediaArchive.reset();
 	unlockTerms();
 	data().clear();
 	ClickHandler::clearActive();
@@ -368,6 +372,10 @@ Session::~Session() {
 
 Account &Session::account() const {
 	return *_account;
+}
+
+Ayu::Archive::Service &Session::mediaArchive() const {
+	return *_mediaArchive;
 }
 
 Storage::Account &Session::local() const {
