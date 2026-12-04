@@ -16,11 +16,14 @@
 #include "info/info_memento.h"
 #include "main/main_session.h"
 #include "mainwindow.h"
+#include "ui/boxes/confirm_box.h"
 #include "ui/text/format_values.h"
-#include "ui/painter.h"
 #include "ui/text/text_utilities.h"
 #include "ui/toast/toast.h"
+#include "ui/widgets/checkbox.h"
 #include "ui/widgets/popup_menu.h"
+#include "ui/painter.h"
+#include "ui/vertical_list.h"
 #include "window/window_session_controller.h"
 
 #include "styles/style_ayu_styles.h"
@@ -33,10 +36,8 @@
 #include <QtCore/QSignalBlocker>
 #include <QtGui/QDesktopServices>
 #include <QtWidgets/QAbstractButton>
-#include <QtWidgets/QCheckBox>
 #include <QtWidgets/QHeaderView>
 #include <QtWidgets/QLabel>
-#include <QtWidgets/QMessageBox>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QStyledItemDelegate>
@@ -380,7 +381,7 @@ Panel::Panel(QWidget *parent,
 	_emptyImport->setFont(st::semiboldFont->f);
 	emptyLayout->addWidget(_emptyImport, 0, Qt::AlignHCenter);
 	connect(_emptyImport, &QPushButton::clicked, this, [=] {
-		WithRoot(_window, crl::guard(this, [=] { ShowImport(this, &_window->session()); }));
+		WithRoot(_window, crl::guard(this, [=] { ShowImport(_window); }));
 	});
 	emptyLayout->addStretch();
 	layout->addWidget(_empty, 1);
@@ -705,14 +706,15 @@ void Panel::tools() {
 	_popup = base::make_unique_q<Ui::PopupMenu>(this, st::popupMenuWithIcons);
 	const auto menu = _popup.get();
 	menu->addAction(Translate(Label::Root), [=] {
-		PickDirectory(this, {}, [=](QString path) {
+		PickDirectory(this, {}, crl::guard(this, [=](QString path) {
 			_service.apply([&](Store &store) { store.setSetting(u"root"_q, path); });
-		});
+		}));
 	});
-	menu->addAction(Translate(Label::DefaultScope),
-		[=] { ShowRules(this, &_window->session(), {}, true); });
+	menu->addAction(
+		Translate(Label::DefaultScope),
+		[=] { ShowRules(_window, {}, true); });
 	menu->addAction(Translate(Label::Import), [=] {
-		WithRoot(_window, crl::guard(this, [=] { ShowImport(this, &_window->session()); }));
+		WithRoot(_window, crl::guard(this, [=] { ShowImport(_window); }));
 	});
 	if (_service.store() && !_service.store()->setting(u"legacy"_q).isEmpty()) {
 		menu->addAction(Translate(Label::Refresh), [=] {
@@ -737,32 +739,47 @@ void Panel::unsubscribe(const Row &row) {
 				   "AND state IN ('queue','active','wait','failed')",
 			{source.peer, source.topic}),
 		"n");
-	const auto box = new QMessageBox(QMessageBox::Question,
-		Translate(Label::UnsubscribeDo),
-		Translate(Label::UnsubscribeConfirm).arg(n),
-		QMessageBox::Ok | QMessageBox::Cancel,
-		this);
-	const auto finish = new QCheckBox(Translate(Label::Finish), box);
-	box->setCheckBox(finish);
-	box->setAttribute(Qt::WA_DeleteOnClose);
-	connect(box, &QDialog::finished, this, [=](int result) {
-		if (result == QMessageBox::Ok && _service.apply([&](Store &store) {
-				if (Text(store.source(source.peer, source.topic), "generation")
-					!= Text(row, "generation")) {
-					throw std::runtime_error(
-						Translate(Label::StaleSubscription).toStdString());
+	const auto window = _window;
+	const auto generation = Text(row, "generation");
+	window->show(Box([=](not_null<Ui::GenericBox *> box) {
+		auto checkbox = object_ptr<Ui::Checkbox>(
+			box,
+			Translate(Label::Finish),
+			false,
+			st::defaultBoxCheckbox);
+		const auto finish = checkbox.data();
+		Ui::ConfirmBox(box, {
+			.text = Translate(Label::UnsubscribeConfirm).arg(n),
+			.confirmed = crl::guard(window, [=](Fn<void()> close) {
+				const auto keep = finish->checked();
+				auto &service = window->session().mediaArchive();
+				if (service.apply([&](Store &store) {
+						if (Text(store.source(source.peer, source.topic), "generation")
+							!= generation) {
+							throw std::runtime_error(
+								Translate(Label::StaleSubscription).toStdString());
+						}
+						store.unsubscribe(source.peer, source.topic, keep);
+				})) {
+					service.retireDiscarded();
+					close();
+				} else {
+					window->show(Ui::MakeInformBox(service.error()));
 				}
-				store.unsubscribe(source.peer, source.topic, finish->isChecked());
-			})) {
-			_service.retireDiscarded();
-		}
-	});
-	box->open();
+			}),
+			.confirmText = Translate(Label::UnsubscribeDo),
+			.cancelText = Translate(Label::Cancel),
+			.confirmStyle = &st::attentionBoxButton,
+			.title = Translate(Label::UnsubscribeDo),
+		});
+		box->addRow(std::move(checkbox));
+		Ui::AddSkip(box->verticalLayout());
+	}));
 }
 
 void Panel::redirect(const Row &row) {
 	const auto id = Number(row, "id");
-	PickDirectory(this, QFileInfo(Text(row, "path")).absolutePath(), [=](QString dir) {
+	const auto picked = crl::guard(this, [=](QString dir) {
 		_service.background([=](Store &s) { s.redirectJob(id, dir, false); },
 			crl::guard(this, [=](QString error) {
 				if (error.isEmpty()) {
@@ -772,25 +789,24 @@ void Panel::redirect(const Row &row) {
 					notice(error);
 					return;
 				}
-				const auto box = new QMessageBox(QMessageBox::Question,
-					Translate(Label::ChangePath),
-					error + '\n' + Translate(Label::LegacyStart) + u"?"_q,
-					QMessageBox::Yes | QMessageBox::No,
-					this);
-				box->setAttribute(Qt::WA_DeleteOnClose);
-				connect(box, &QDialog::finished, this, [=](int answer) {
-					if (answer == QMessageBox::Yes) {
+				_window->show(Ui::MakeConfirmBox({
+					.text = error,
+					.confirmed = crl::guard(this, [=](Fn<void()> close) {
+						close();
 						_service.background([=](Store &s) { s.redirectJob(id, dir, true); },
 							crl::guard(this, [=](QString reason) {
 								if (!reason.isEmpty()) {
 									notice(reason);
 								}
 							}));
-					}
-				});
-				box->open();
+					}),
+					.confirmText = Translate(Label::LegacyStart),
+					.cancelText = Translate(Label::Cancel),
+					.title = Translate(Label::ChangePath),
+				}));
 			}));
 	});
+	PickDirectory(this, QFileInfo(Text(row, "path")).absolutePath(), picked);
 }
 
 void Panel::sourceMenu(Ui::PopupMenu &menu, const Row &row) {
@@ -799,10 +815,12 @@ void Panel::sourceMenu(Ui::PopupMenu &menu, const Row &row) {
 	if (!_service.scanIssue(generation).isEmpty()) {
 		menu.addAction(Translate(Label::Retry), [=] { _service.retrySource(generation); });
 	}
-	menu.addAction(Translate(Label::Rules),
-		[=] { ShowRules(this, &_window->session(), source); });
-	menu.addAction(Translate(Label::History),
-		[=] { ShowHistory(this, &_window->session(), source); });
+	menu.addAction(
+		Translate(Label::Rules),
+		[=] { ShowRules(_window, source); });
+	menu.addAction(
+		Translate(Label::History),
+		[=] { ShowHistory(_window, source); });
 	menu.addAction(Translate(Label::Unsub), [=] { unsubscribe(row); });
 }
 
@@ -926,7 +944,7 @@ void AddSourceAction(not_null<Controller *> window,
 	if (subscribed) {
 		menu(Translate(Label::Rules),
 			crl::guard(window,
-				[=] { ShowRules(window->widget(), &window->session(), scope); }),
+				[=] { ShowRules(window, scope); }),
 			&st::menuIconSettings);
 		return;
 	}
