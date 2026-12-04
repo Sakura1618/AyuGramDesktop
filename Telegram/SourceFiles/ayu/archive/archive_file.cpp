@@ -128,6 +128,52 @@ QString NewPartTemplate(Store &store, qint64 id, const QString &path) {
 							.arg(id));
 }
 
+QString CreatedPartPath(const QString &pattern, QTemporaryFile &file) {
+	// Use the template directory because Qt 5 may return a bare "UNC/" prefix.
+	const auto name = QFileInfo(file.fileName()).fileName();
+	if (name.isEmpty()) {
+		Fail(QStringLiteral("Cannot determine the archive temporary file name."));
+	}
+	return QFileInfo(pattern).absoluteDir().filePath(name);
+}
+
+QString ResolveUncPart(const QString &saved) {
+#ifdef Q_OS_WIN
+	const auto path = QDir::fromNativeSeparators(saved);
+	if (path.startsWith(QStringLiteral("UNC/"), Qt::CaseInsensitive)) {
+		return QStringLiteral("//") + path.mid(4);
+	}
+#endif
+	return saved;
+}
+
+#ifdef Q_OS_WIN
+QString WindowsLookupPath(const QString &path) {
+	const auto normalized = QDir::fromNativeSeparators(path);
+	if (normalized.startsWith(QStringLiteral("//?/UNC/"), Qt::CaseInsensitive)) {
+		return QStringLiteral("//") + normalized.mid(8);
+	}
+	return normalized.startsWith(QStringLiteral("//?/")) ? normalized.mid(4) : normalized;
+}
+#endif
+
+QString JobPartPath(const Row &job) {
+	const auto saved = Text(job, "part");
+	const auto resolved = ResolveUncPart(saved);
+#ifdef Q_OS_WIN
+	if (resolved != saved) {
+		const auto target = Text(job, "path");
+		if (Text(job, "part_key").isEmpty() || !QDir::isAbsolutePath(target)
+			|| WindowsLookupPath(QFileInfo(resolved).absolutePath()).compare(
+					WindowsLookupPath(QFileInfo(target).absolutePath()),
+					Qt::CaseInsensitive) != 0) {
+			Fail(QStringLiteral("Cannot verify the folder for the saved UNC partial."));
+		}
+	}
+#endif
+	return resolved;
+}
+
 void EnsureOwned(QFile &file, const Row &job) {
 	const auto expected = Text(job, "part_key");
 	if (QFileInfo(file).isSymLink()
@@ -298,12 +344,13 @@ void RememberDiscard(Store &store, const Row &job) {
 	if (!Text(job, "part").isEmpty() && !Text(job, "part_key").isEmpty()) {
 		store.db().execute(
 			"INSERT OR IGNORE INTO discarded(path,job,file_key) VALUES(?,?,?)",
-			{ Text(job, "part"), Number(job, "id"), Text(job, "part_key") });
+			{ JobPartPath(job), Number(job, "id"), Text(job, "part_key") });
 	}
 }
 
 void PurgeDiscard(Store &store, const Row &receipt) {
-	const auto path = Text(receipt, "path");
+	const auto saved = Text(receipt, "path");
+	const auto path = ResolveUncPart(saved);
 	const auto id = Number(receipt, "job");
 	const auto info = QFileInfo(path);
 	const auto prefix = QStringLiteral(".ayu-%1-%2-")
@@ -314,12 +361,24 @@ void PurgeDiscard(Store &store, const Row &receipt) {
 		|| name.size() != prefix.size() + 11) {
 		return;
 	}
-	if (!store.db()
-			 .one(
-				 "SELECT id FROM jobs WHERE part=? COLLATE NOCASE "
-				 "OR (state='done' AND path=? COLLATE NOCASE) LIMIT 1",
-				 { path, path })
-			 .isEmpty()) {
+#ifdef Q_OS_WIN
+	const auto normal = WindowsLookupPath(path);
+	const auto unc = normal.startsWith(QStringLiteral("//"));
+	const auto legacy = unc ? QStringLiteral("UNC/") + normal.mid(2) : normal;
+	const auto extended = unc
+		? QStringLiteral("//?/UNC/") + normal.mid(2)
+		: QStringLiteral("//?/") + normal;
+	const auto inUse = store.db().one(
+		"SELECT id FROM jobs "
+		"WHERE replace(part,char(92),'/') COLLATE NOCASE IN (?,?,?) "
+		"OR (state='done' AND replace(path,char(92),'/') COLLATE NOCASE IN (?,?,?)) LIMIT 1",
+		{ normal, legacy, extended, normal, legacy, extended });
+#else
+	const auto inUse = store.db().one(
+		"SELECT id FROM jobs WHERE part=? COLLATE NOCASE "
+		"OR (state='done' AND path=? COLLATE NOCASE) LIMIT 1", { path, path });
+#endif
+	if (!inUse.isEmpty()) {
 		return;
 	}
 	if (info.exists()) {
@@ -337,7 +396,7 @@ void PurgeDiscard(Store &store, const Row &receipt) {
 	}
 	store.db().execute(
 		"DELETE FROM discarded WHERE path=? AND file_key=?",
-		{ path, Text(receipt, "file_key") });
+		{ saved, Text(receipt, "file_key") });
 }
 
 void ReleaseDiscarded(Store &store, qint64 id) {
@@ -379,16 +438,18 @@ ArchiveFile::ArchiveFile(Store &store, const Row &job)
 	if (path.isEmpty()) {
 		path = store.destination(_job);
 	}
-	auto part = Text(_job, "part");
+	const auto savedPart = Text(_job, "part");
+	auto part = JobPartPath(_job);
 	if (part.isEmpty()) {
 		if (_committed) {
 			Fail(QStringLiteral("Saved checkpoint has no partial file."));
 		}
-		QTemporaryFile fresh(NewPartTemplate(store, id, path));
+		const auto pattern = NewPartTemplate(store, id, path);
+		QTemporaryFile fresh(pattern);
 		if (!fresh.open()) {
 			Fail(fresh.errorString());
 		}
-		part = fresh.fileName();
+		part = CreatedPartPath(pattern, fresh);
 		const auto key = FileKey(fresh);
 		Flush(fresh);
 		FlushDirectory(part);
@@ -405,6 +466,15 @@ ArchiveFile::ArchiveFile(Store &store, const Row &job)
 		Fail(_file.errorString());
 	}
 	EnsureOwned(_file, _job);
+	if (!savedPart.isEmpty() && savedPart != part) {
+		store.db().execute(
+			"UPDATE jobs SET part=? WHERE id=? AND part=? AND part_key=?",
+			{ part, id, savedPart, Text(_job, "part_key") });
+		if (!store.db().changes()) {
+			Fail(QStringLiteral("Archive partial changed while its UNC path was repaired."));
+		}
+		_job[QStringLiteral("part")] = part;
+	}
 	const auto changed =
 		(_file.size() != _committed || Modified(_file) != Number(_job, "part_mtime")
 		 || Text(_job, "part_key").isEmpty());
@@ -489,7 +559,7 @@ void ArchiveFile::checkpoint() {
 void ArchiveFile::publish() {
 	const auto id = Number(_job, "id");
 	const auto size = Number(_job, "size");
-	const auto part = Text(_job, "part");
+	const auto part = JobPartPath(_job);
 	auto path = Text(_job, "path");
 	if (!recoveringPublication()) {
 		if (_offset != size || _file.size() != size) {
@@ -590,9 +660,10 @@ void Store::redirectJob(qint64 id, const QString &directory, bool restartFromZer
 	}
 	try {
 		const auto path = QDir(directory).filePath(SafeName(Text(current, "name")));
-		const auto part = Text(current, "part");
+		const auto part = JobPartPath(current);
 		const auto ready = restartFromZero ? qint64(0) : Number(current, "ready");
-		QTemporaryFile fresh(NewPartTemplate(*this, id, path));
+		const auto pattern = NewPartTemplate(*this, id, path);
+		QTemporaryFile fresh(pattern);
 		if (!fresh.open()) {
 			Fail(fresh.errorString());
 		}
@@ -607,10 +678,11 @@ void Store::redirectJob(qint64 id, const QString &directory, bool restartFromZer
 			VerifyRanges(*this, current, old, true, &fresh);
 			old.close();
 		}
+		const auto freshPath = CreatedPartPath(pattern, fresh);
 		Flush(fresh);
-		FlushDirectory(fresh.fileName());
+		FlushDirectory(freshPath);
 		const auto key = FileKey(fresh);
-		const auto modified = Modified(fresh);
+		const auto modified = QFileInfo(freshPath).lastModified().toMSecsSinceEpoch();
 		_db.transaction([&] {
 			RememberDiscard(*this, current);
 			if (restartFromZero) {
@@ -621,7 +693,7 @@ void Store::redirectJob(qint64 id, const QString &directory, bool restartFromZer
 				"ready=?,part=?,part_key=?,part_mtime=?,path=?,directory=?,"
 				"state='queue',retry_at=0,attempts=0,error='' WHERE id=? AND "
 				"state='relocating'",
-				{ ready, fresh.fileName(), key, modified, path, directory, id });
+				{ ready, freshPath, key, modified, path, directory, id });
 			if (!_db.changes()) {
 				Fail(QStringLiteral(
 					"Archive transfer was cancelled while changing destination."));
