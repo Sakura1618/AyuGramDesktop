@@ -41,6 +41,10 @@ void ShowRules(
 		not_null<Window::SessionController *> window,
 		Source scope,
 		bool defaults = false);
+void ShowSubscribe(
+		not_null<Window::SessionController *> window,
+		Source scope,
+		qint64 cursor);
 void ShowHistory(not_null<Window::SessionController *> window, Source scope);
 void ShowImport(
 		not_null<Window::SessionController *> window,

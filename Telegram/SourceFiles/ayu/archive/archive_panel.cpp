@@ -2,7 +2,6 @@
 
 #include "ayu/archive/archive_service.h"
 #include "ayu/archive/archive_text.h"
-#include "base/unixtime.h"
 #include "base/unique_qptr.h"
 #include "core/application.h"
 #include "core/core_settings.h"
@@ -18,8 +17,7 @@
 #include "mainwindow.h"
 #include "ui/boxes/confirm_box.h"
 #include "ui/text/format_values.h"
-#include "ui/text/text_utilities.h"
-#include "ui/toast/toast.h"
+#include "ui/widgets/buttons.h"
 #include "ui/widgets/checkbox.h"
 #include "ui/widgets/popup_menu.h"
 #include "ui/painter.h"
@@ -130,6 +128,9 @@ void RowDelegate::paint(QPainter *p,
 	initStyleOption(&opt, index);
 	opt.text.clear();
 	opt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &opt, p, opt.widget);
+	if (index.column() != 0) {
+		return;
+	}
 	const auto pad = st::ayuArchiveRowPadding;
 	const auto track = st::ayuArchiveTrackHeight;
 	const auto iconSize = st::ayuArchiveRowIconSize;
@@ -152,7 +153,7 @@ void RowDelegate::paint(QPainter *p,
 		p->setBrush(st::windowBgOver->c);
 		p->drawRoundedRect(icon, pad, pad);
 		auto ext = QFileInfo(Text(row, "name")).suffix().toUpper();
-		if (ext.isEmpty() || kind == u"batch"_q) {
+		if (ext.isEmpty()) {
 			st::menuIconDownload.paint(*p,
 				icon.center().x() - st::menuIconDownload.width() / 2,
 				icon.center().y() - st::menuIconDownload.height() / 2,
@@ -195,6 +196,17 @@ void RowDelegate::paint(QPainter *p,
 	p->restore();
 }
 
+class SourceButtons final : public Ui::RpWidget {
+public:
+	explicit SourceButtons(QWidget *parent);
+	void setActions(Fn<void()> settings, Fn<void()> unsubscribe);
+
+private:
+	Ui::IconButton *_settings = nullptr;
+	Ui::IconButton *_unsubscribe = nullptr;
+
+};
+
 class Memento final : public Info::ContentMemento {
 public:
 	Memento(bool downloads, Source source);
@@ -223,7 +235,6 @@ private:
 	void tools();
 	void unsubscribe(const Row &row);
 	void redirect(const Row &row);
-	void batchMenu(Ui::PopupMenu &menu, const Row &row);
 	void jobMenu(Ui::PopupMenu &menu, const Row &row);
 	void sourceMenu(Ui::PopupMenu &menu, const Row &row);
 	void append(const Row &row,
@@ -254,6 +265,31 @@ private:
 	bool _hasNext = false;
 	Source _focus;
 };
+
+SourceButtons::SourceButtons(QWidget *parent)
+: Ui::RpWidget(parent) {
+	const auto layout = new QHBoxLayout(this);
+	layout->setContentsMargins(0, 0, 0, 0);
+	layout->setSpacing(0);
+	_settings = new Ui::IconButton(this, st::boxTitleClose);
+	_settings->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
+	_settings->setIconOverride(&st::menuIconSettings, &st::menuIconSettings);
+	_settings->setObjectName(u"archiveSourceSettings"_q);
+	_settings->setAccessibleName(Translate(Label::Rules));
+	_settings->setToolTip(Translate(Label::Rules));
+	_unsubscribe = new Ui::IconButton(this, st::boxTitleClose);
+	_unsubscribe->setFixedSize(st::boxTitleClose.width, st::boxTitleClose.height);
+	_unsubscribe->setObjectName(u"archiveSourceUnsubscribe"_q);
+	_unsubscribe->setAccessibleName(Translate(Label::UnsubscribeDo));
+	_unsubscribe->setToolTip(Translate(Label::UnsubscribeDo));
+	layout->addWidget(_settings, 0, Qt::AlignVCenter);
+	layout->addWidget(_unsubscribe, 0, Qt::AlignVCenter);
+}
+
+void SourceButtons::setActions(Fn<void()> settings, Fn<void()> unsubscribe) {
+	_settings->setClickedCallback(std::move(settings));
+	_unsubscribe->setClickedCallback(std::move(unsubscribe));
+}
 
 Memento::Memento(bool tab, Source source)
 : ContentMemento(Info::Downloads::Tag{})
@@ -354,7 +390,13 @@ Panel::Panel(QWidget *parent,
 	_list->setItemDelegate(new RowDelegate(&_window->session(), _list));
 	_list->setUniformRowHeights(true);
 	_list->setRootIsDecorated(false);
+	_list->setColumnCount(2);
+	_list->setAllColumnsShowFocus(true);
 	_list->setHeaderHidden(true);
+	_list->header()->setStretchLastSection(false);
+	_list->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+	_list->header()->setSectionResizeMode(1, QHeaderView::Fixed);
+	_list->setColumnWidth(1, 2 * st::boxTitleClose.width);
 	_list->setSelectionMode(QAbstractItemView::SingleSelection);
 	_list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 	_list->setWordWrap(true);
@@ -530,6 +572,17 @@ void Panel::append(const Row &r,
 	row->setData(0, Qt::UserRole + 5, metric);
 	row->setText(0, name + '\n' + detail);
 	row->setToolTip(0, detail);
+	if (kind == u"source"_q) {
+		auto buttons = static_cast<SourceButtons *>(_list->itemWidget(row, 1));
+		if (!buttons) {
+			buttons = new SourceButtons(_list);
+			_list->setItemWidget(row, 1, buttons);
+		}
+		const auto source = ToSource(r);
+		buttons->setActions(
+			crl::guard(this, [=] { ShowRules(_window, source); }),
+			crl::guard(this, [=] { unsubscribe(r); }));
+	}
 }
 
 void Panel::notice(const QString &message) {
@@ -552,6 +605,7 @@ void Panel::refresh() {
 		const auto restoreUpdates = gsl::finally([=] { _list->setUpdatesEnabled(true); });
 		_rowIndex = 0;
 		const auto jobs = _tabs->currentIndex() == 1;
+		_list->setColumnHidden(1, jobs);
 		_hasNext = false;
 		if (jobs) {
 			auto rows = store->jobs(PageSize + 1, _page * PageSize);
@@ -605,21 +659,6 @@ void Panel::refresh() {
 							.arg(Number(stats, "n") - active)
 							.arg(active));
 			}
-			for (const auto &b : store->batches()) {
-				auto detail = Translate(Label::Stats)
-								  .arg(Number(b, "found"))
-								  .arg(Number(b, "completed"))
-								  .arg(Size(Number(b, "bytes")));
-				if (!Text(b, "error").isEmpty()) {
-					detail += u" · "_q + Text(b, "error");
-				}
-				append(b,
-					u"batch"_q,
-					Translate(Label::Batch) + u" · "_q + SourceName(b),
-					detail + u" · "_q
-						+ (Number(b, "scanned") ? Translate(Label::Scanned)
-												: Translate(Label::Scanning)));
-			}
 		}
 		while (_list->topLevelItemCount() > _rowIndex) {
 			delete _list->takeTopLevelItem(_rowIndex);
@@ -663,7 +702,7 @@ void Panel::actions() {
 	const auto t = type();
 	const auto state = Text(row, "state");
 	_more->setVisible(!row.isEmpty());
-	const auto can = t == u"source"_q || (t == u"batch"_q && !Number(row, "started"))
+	const auto can = t == u"source"_q
 		|| (t == u"job"_q && state != u"done"_q && state != u"publishing"_q);
 	_toggle->setVisible(can);
 	if (!can) {
@@ -673,7 +712,6 @@ void Panel::actions() {
 		Number(row, "held") || (Number(row, "source_paused") && !Number(row, "forced"));
 	_toggle->setText(t == u"source"_q
 			? Translate(Number(row, "paused") ? Label::Start : Label::Pause)
-			: t == u"batch"_q							 ? Translate(Label::StartBatch)
 			: state == u"old"_q							 ? Translate(Label::LegacyStart)
 			: paused || state == u"skipped"_q			 ? Translate(Label::Start)
 			: state == u"wait"_q || state == u"failed"_q ? Translate(Label::Retry)
@@ -687,8 +725,6 @@ void Panel::toggle() {
 	_service.apply([&](Store &s) {
 		if (t == u"source"_q) {
 			s.setPaused(Number(row, "peer"), Number(row, "topic"), !Number(row, "paused"));
-		} else if (t == u"batch"_q) {
-			s.startBatch(id);
 		} else if (t == u"job"_q) {
 			const auto state = Text(row, "state");
 			if ((state == u"queue"_q || state == u"active"_q) && !Number(row, "held")
@@ -818,28 +854,7 @@ void Panel::sourceMenu(Ui::PopupMenu &menu, const Row &row) {
 	menu.addAction(
 		Translate(Label::Rules),
 		[=] { ShowRules(_window, source); });
-	menu.addAction(
-		Translate(Label::History),
-		[=] { ShowHistory(_window, source); });
 	menu.addAction(Translate(Label::Unsub), [=] { unsubscribe(row); });
-}
-
-void Panel::batchMenu(Ui::PopupMenu &menu, const Row &row) {
-	const auto id = Number(row, "id");
-	if (Number(row, "retry_at") == std::numeric_limits<qint64>::max()) {
-		menu.addAction(Translate(Label::Retry), [=] {
-			_service.apply([&](Store &s) {
-				s.db().execute(
-					"UPDATE batches SET retry_at=0,error='' WHERE id=? AND NOT stopped",
-					{id});
-			});
-		});
-	}
-	menu.addAction(Translate(Label::StopBatch), [=] {
-		if (_service.apply([&](Store &s) { s.stopBatch(id); })) {
-			_service.retireDiscarded();
-		}
-	});
 }
 
 void Panel::jobMenu(Ui::PopupMenu &menu, const Row &row) {
@@ -884,8 +899,6 @@ void Panel::menu() {
 	const auto menu = _popup.get();
 	if (type() == u"source"_q) {
 		sourceMenu(*menu, row);
-	} else if (type() == u"batch"_q) {
-		batchMenu(*menu, row);
 	} else {
 		jobMenu(*menu, row);
 	}
@@ -948,62 +961,9 @@ void AddSourceAction(not_null<Controller *> window,
 			&st::menuIconSettings);
 		return;
 	}
-	menu(Translate(scope.topic ? Label::SubscribeTopic : Label::SubscribeChat),
-		crl::guard(window,
-			[=] {
-				WithRoot(window, crl::guard(window, [=] {
-					auto &service = window->session().mediaArchive();
-					auto generation = QString();
-					const auto ok = service.apply([&](Store &store) {
-						store.db().transaction([&] {
-							if (!store.source(scope.peer, scope.topic).isEmpty()) {
-								return;
-							}
-							store.subscribe(scope, base::unixtime::now(), cursor);
-							const auto mask = store.setting(u"default_mask"_q);
-							auto rule = Rule();
-							if (!mask.isEmpty()) {
-								rule.mask = mask.toInt();
-							}
-							rule.extensions = store.setting(u"default_extensions"_q);
-							rule.excluded = store.setting(u"default_excluded"_q);
-							rule.minSize = store.setting(u"default_min"_q).toLongLong();
-							rule.maxSize = store.setting(u"default_max"_q).toLongLong();
-							store.changeRule(scope.peer, scope.topic, rule);
-							generation =
-								Text(store.source(scope.peer, scope.topic), "generation");
-						});
-					});
-					if (!ok) {
-						window->showToast(service.error());
-						return;
-					}
-					if (generation.isEmpty()) {
-						return;
-					}
-					service.reconcile();
-					auto text = TextWithEntities{Translate(Label::Added) + u"  "_q};
-					text.append(Ui::Text::Link(Translate(Label::Undo)));
-					window->showToast(Ui::Toast::Config{
-						.text = text,
-						.filter = crl::guard(window,
-							[=](const auto &...) {
-								auto &archive = window->session().mediaArchive();
-								if (archive.apply([&](Store &s) {
-										if (generation
-											== Text(s.source(scope.peer, scope.topic),
-												"generation")) {
-											s.unsubscribe(scope.peer, scope.topic, false);
-										}
-									})) {
-									archive.retireDiscarded();
-								}
-								return false;
-							}),
-						.duration = 5000,
-					});
-				}));
-			}),
+	menu(
+		Translate(scope.topic ? Label::SubscribeTopic : Label::SubscribeChat),
+		crl::guard(window, [=] { ShowSubscribe(window, scope, cursor); }),
 		&st::menuIconDownload);
 }
 
