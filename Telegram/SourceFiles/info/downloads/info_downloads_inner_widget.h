@@ -14,6 +14,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 namespace Ui {
 class VerticalLayout;
 class SearchFieldController;
+class SettingsButton;
 } // namespace Ui
 
 namespace Info {
@@ -64,6 +65,7 @@ private:
 
 	const not_null<Controller*> _controller;
 
+	object_ptr<Ui::SettingsButton> _summary;
 	object_ptr<Media::ListWidget> _list = { nullptr };
 	object_ptr<EmptyWidget> _empty;
 
