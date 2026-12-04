@@ -887,6 +887,103 @@ void LargeRestart() {
 			  << '\n';
 }
 
+#ifdef Q_OS_WIN
+void UncArchive(const QString &directory) {
+	const auto root = QDir(QDir::fromNativeSeparators(directory));
+	Check(root.path().startsWith(QStringLiteral("//")) && root.exists(),
+		"UNC test requires a dedicated existing SMB directory");
+	QTemporaryDir local;
+	Check(local.isValid(), "local UNC fixture database directory");
+	Store store(QDir(local.path()).filePath("unc-checks.sqlite"));
+	store.setSetting("root", root.path());
+	const auto source = Source{ 500, 17, "NAS test", QStringLiteral("续传"), 0 };
+	const auto legacy = [](const QString &path) {
+		const auto normalized = QDir::fromNativeSeparators(path);
+		Check(normalized.startsWith(QStringLiteral("//")), "full UNC path in archive database");
+		return QStringLiteral("UNC/") + normalized.mid(2);
+	};
+	const auto first = store.enqueue(Media(source, 1, 600, "verified.mp4"), Origin::Manual);
+	{
+		ArchiveFile archive(store, store.job(first));
+		archive.append("abcd");
+		archive.checkpoint();
+	}
+	const auto partial = Text(store.job(first), "part");
+	const auto key = Text(store.job(first), "part_key");
+	Check(!key.isEmpty(), "SMB exposes a durable file identity");
+	Check(Read(partial) == "abcd", "create and reopen a real NAS partial");
+	store.db().transaction([&] {
+		store.db().execute("UPDATE jobs SET part=? WHERE id=?",
+			{ QDir::toNativeSeparators(partial), first });
+		store.db().execute("INSERT INTO discarded VALUES(?,?,?)",
+			{ legacy(partial), first, key });
+	});
+	store.retireDiscardedParts();
+	Check(Read(partial) == "abcd"
+		&& !store.db().one("SELECT path FROM discarded WHERE job=?", { first }).isEmpty(),
+		"legacy UNC cleanup protects a live partial recorded with backslashes");
+	store.db().execute("DELETE FROM discarded WHERE job=?", { first });
+	store.db().execute(
+		"UPDATE jobs SET part=?,part_key=? WHERE id=?",
+		{ legacy(partial), QStringLiteral("wrong identity"), first });
+	auto rejected = false;
+	try {
+		ArchiveFile archive(store, store.job(first));
+	} catch (const std::exception &) {
+		rejected = true;
+	}
+	Check(rejected && Read(partial) == "abcd"
+		&& Text(store.job(first), "part") == legacy(partial),
+		"legacy UNC recovery leaves a mismatched file and its checkpoint intact");
+	store.db().execute(
+		"UPDATE jobs SET part_key=? WHERE id=?", { key, first });
+	{
+		ArchiveFile archive(store, store.job(first));
+		Check(archive.offset() == 4 && Text(store.job(first), "part") == partial,
+			"persist the recovered UNC path after verifying identity");
+		archive.append("efgh");
+		archive.checkpoint();
+	}
+	store.db().execute(
+		"UPDATE jobs SET part=?,state='publishing' WHERE id=?",
+		{ legacy(partial), first });
+	{
+		ArchiveFile archive(store, store.job(first));
+		Check(archive.recoveringPublication(), "resume an interrupted UNC publication");
+		archive.publish();
+	}
+	const auto completed = store.job(first);
+	Check(Text(completed, "state") == "done" && Read(Text(completed, "path")) == "abcdefgh",
+		"UNC publication matches all bytes");
+	Check(!QFile::exists(partial), "published UNC partial was renamed");
+
+	const auto second = store.enqueue(Media(source, 2, 601, "relocated.mp4"), Origin::Manual);
+	{
+		ArchiveFile archive(store, store.job(second));
+		archive.append("mnop");
+		archive.checkpoint();
+	}
+	const auto oldPart = Text(store.job(second), "part");
+	store.db().execute(
+		"UPDATE jobs SET part=?,state='wait' WHERE id=?",
+		{ legacy(oldPart), second });
+	store.redirectJob(second, root.filePath("relocated"), false);
+	const auto moved = store.job(second);
+	Check(QDir::fromNativeSeparators(Text(moved, "part")).startsWith(QStringLiteral("//"))
+		&& !QFile::exists(oldPart) && Number(moved, "ready") == 4
+		&& Read(Text(moved, "part")) == "mnop",
+		"relocating a legacy UNC task preserves bytes and retires the old file");
+	{
+		ArchiveFile archive(store, store.job(second));
+		archive.append("qrst");
+		archive.publish();
+	}
+	Check(Read(Text(store.job(second), "path")) == "mnopqrst",
+		"relocated UNC file verifies after publication");
+	std::cout << "PASS actual SMB: create, reject wrong identity, recover, publish, relocate\n";
+}
+#endif
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -900,6 +997,10 @@ int main(int argc, char *argv[]) {
 				arguments.size() == 3
 				&& arguments.at(1) == QStringLiteral("--large-writer")) {
 				WriteLargePartial(arguments.at(2));
+#ifdef Q_OS_WIN
+			} else if (arguments.size() == 3 && arguments.at(1) == QStringLiteral("--unc")) {
+				UncArchive(arguments.at(2));
+#endif
 			} else {
 				return 2;
 			}
