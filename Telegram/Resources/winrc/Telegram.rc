@@ -19,6 +19,8 @@
 	#include <winres.h>
 #endif
 
+#include "../../SourceFiles/ayu/ayu_fork_version.h"
+
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
 
@@ -44,8 +46,8 @@ IDI_ICON1               ICON                    "..\\art\\icon256.ico"
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 7,2,9,0
- PRODUCTVERSION 7,2,9,0
+ FILEVERSION AYU_FORK_VERSION_NUMBERS
+ PRODUCTVERSION AYU_FORK_VERSION_NUMBERS
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -61,11 +63,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Radolyn Labs"
-            VALUE "FileDescription", "AyuGram Desktop"
-            VALUE "FileVersion", "7.2.9.0"
+            VALUE "FileDescription", "AyuGram Desktop Fork"
+            VALUE "FileVersion", AYU_FORK_VERSION_STRING
             VALUE "LegalCopyright", "Copyright (C) 2014-2026"
-            VALUE "ProductName", "AyuGram Desktop"
-            VALUE "ProductVersion", "7.2.9.0"
+            VALUE "ProductName", "AyuGram Desktop Fork"
+            VALUE "ProductVersion", AYU_FORK_VERSION_STRING
         END
     END
     BLOCK "VarFileInfo"

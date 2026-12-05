@@ -1,0 +1,7 @@
+#ifndef AYU_FORK_VERSION_H
+#define AYU_FORK_VERSION_H
+
+#define AYU_FORK_VERSION_STRING "1.0.0"
+#define AYU_FORK_VERSION_NUMBERS 1,0,0,0
+
+#endif
