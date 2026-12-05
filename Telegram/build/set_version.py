@@ -141,9 +141,7 @@ rcReplaces = [
   [ r'("ProductVersion",\s+)"\d+\.\d+\.\d+\.\d+"', r'\g<1>"' + withdot + '"' ],
 ]
 
-print('Patching Telegram.rc...')
-replaceInFile(scriptPath + '/../Resources/winrc/Telegram.rc', rcReplaces)
-
+# Telegram.rc uses the fork version from ayu_fork_version.h.
 print('Patching Updater.rc...')
 replaceInFile(scriptPath + '/../Resources/winrc/Updater.rc', rcReplaces)
 

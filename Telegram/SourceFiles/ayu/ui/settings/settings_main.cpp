@@ -8,6 +8,7 @@
 
 #include "settings/sections/settings_main.h"
 #include "lang_auto.h"
+#include "ayu/ayu_fork_version.h"
 #include "ayu/ayu_settings.h"
 #include "ayu/ui/ayu_logo.h"
 #include "ayu/ui/settings/settings_appearance.h"
@@ -16,7 +17,6 @@
 #include "ayu/ui/settings/settings_filters.h"
 #include "ayu/ui/settings/settings_general.h"
 #include "ayu/ui/settings/settings_other.h"
-#include "core/version.h"
 #include "settings/settings_builder.h"
 #include "settings/settings_common.h"
 #include "styles/style_ayu_settings.h"
@@ -70,8 +70,8 @@ void BuildVersionInfo(SectionBuilder &builder) {
 			.widget = object_ptr<Ui::FlatLabel>(
 				ctx.container,
 				rpl::single(
-					QString("AyuGram Desktop v")
-					+ QString::fromLatin1(AppVersionStr)),
+					u"AyuGram Desktop Fork v"_q
+					+ QString::fromLatin1(AYU_FORK_VERSION_STRING)),
 				st::boxTitle),
 			.align = style::al_top,
 		};

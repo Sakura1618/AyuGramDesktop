@@ -34,11 +34,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #include <QtGui/QClipboard>
 
 // AyuGram includes
+#include "ayu/ayu_fork_version.h"
 #include "window/window_session_controller.h"
 #include "window/window_session_controller_link_info.h"
 
 
 namespace {
+
+constexpr auto kForkRepository = "https://github.com/Sakura1618/AyuGramDesktop";
 
 rpl::producer<TextWithEntities> Text() {
 	return tr::lng_about_text2(
@@ -49,7 +52,7 @@ rpl::producer<TextWithEntities> Text() {
 		lt_github_link,
 		rpl::single(Ui::Text::Link(
 			"GitHub",
-			"https://github.com/AyuGram/AyuGramDesktop")),
+			kForkRepository)),
 		tr::marked);
 }
 
@@ -74,7 +77,7 @@ void AboutBox(not_null<Ui::GenericBox*> box, Window::SessionController* controll
 			st::boxRowPadding.right(),
 			st::boxRowPadding.bottom()));
 	version->setClickedCallback([=] {
-		File::OpenUrl(Core::App().changelogLink());
+		File::OpenUrl(QString::fromLatin1(kForkRepository) + u"/releases"_q);
 	});
 
 	Ui::AddSkip(layout, st::aboutTopSkip);
@@ -123,7 +126,7 @@ QString telegramFaqLink() {
 namespace {
 
 [[nodiscard]] QString CurrentVersionText(bool withCommit) {
-	auto result = QString::fromLatin1(AppVersionStr);
+	auto result = QString::fromLatin1(AYU_FORK_VERSION_STRING);
 	if (Core::BuildIsCanary) {
 		result += Core::CanaryVersionSuffix();
 	} else if (cAlphaVersion()) {
