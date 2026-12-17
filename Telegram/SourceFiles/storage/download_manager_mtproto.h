@@ -7,9 +7,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 */
 #pragma once
 
-#include "data/data_file_origin.h"
 #include "base/timer.h"
 #include "base/weak_ptr.h"
+#include "data/data_file_origin.h"
+#include "storage/download_request.h"
 
 class ApiWrap;
 
@@ -18,12 +19,6 @@ class Error;
 } // namespace MTP
 
 namespace Storage {
-
-// Different part sizes are not supported for now :(
-// Because we start downloading with some part size
-// and then we get a CDN-redirect where we support only
-// fixed part size download for hash checking.
-constexpr auto kDownloadPartSize = 128 * 1024;
 
 class DownloadMtprotoTask;
 
@@ -52,6 +47,7 @@ public:
 	void requestSucceeded(
 		MTP::DcId dcId,
 		int index,
+		int requestSize,
 		int amountAtRequestStart,
 		crl::time timeAtRequestStart);
 	void checkSendNextAfterSuccess(MTP::DcId dcId);
@@ -86,13 +82,17 @@ private:
 		DcSessionBalanceData();
 
 		int requested = 0;
+		int smallRequested = 0;
 		int successes = 0; // Since last timeout in this dc in any session.
 		int maxWaitedAmount = 0;
+		int bulkWindow = kMaxDownloadRequest;
+		crl::time lastBulkResponse = 0;
 	};
 	struct DcBalanceData {
 		DcBalanceData();
 
 		std::vector<DcSessionBalanceData> sessions;
+		crl::time fastestBulk = kMaxDownloadBaselineMs;
 		crl::time lastSessionRemove = 0;
 		int sessionRemoveIndex = 0;
 		int sessionRemoveTimes = 0;
@@ -154,8 +154,9 @@ public:
 	[[nodiscard]] uint64 objectId() const;
 	[[nodiscard]] const Location &location() const;
 
-	[[nodiscard]] virtual bool readyToRequest() const = 0;
-	void loadPart(int sessionIndex);
+	[[nodiscard]] bool hasReadyRequest() const;
+	[[nodiscard]] bool useLargeRequests() const;
+	void loadPart(int sessionIndex, int budget);
 	void removeSession(int sessionIndex);
 
 	void refreshFileReferenceFrom(
@@ -164,10 +165,11 @@ public:
 		const QByteArray &current);
 
 protected:
+	[[nodiscard]] bool isLargeDocument(int64 size) const;
 	[[nodiscard]] bool haveSentRequests() const;
 	[[nodiscard]] bool haveSentRequestForOffset(int64 offset) const;
 	void cancelAllRequests();
-	void cancelRequestForOffset(int64 offset);
+	[[nodiscard]] DownloadRequest cancelRequestForOffset(int64 offset);
 
 	void addToQueue(int priority = 0);
 	void removeFromQueue();
@@ -180,6 +182,7 @@ private:
 	struct RequestData {
 		int64 offset = 0;
 		mutable int sessionIndex = 0;
+		int limit = kDownloadPartSize;
 		int requestedInSession = 0;
 		crl::time sent = 0;
 
@@ -204,13 +207,18 @@ private:
 		Cancel,
 	};
 
+	[[nodiscard]] virtual bool readyToRequest() const = 0;
+	[[nodiscard]] virtual bool allowLargeRequests() const;
+
 	// Called only if readyToRequest() == true.
-	[[nodiscard]] virtual int64 takeNextRequestOffset() = 0;
+	[[nodiscard]] virtual DownloadRequest takeNextRequest(int budget) = 0;
 	virtual bool feedPart(int64 offset, const QByteArray &bytes) = 0;
 	virtual bool setWebFileSizeHook(int64 size);
 	virtual void cancelOnFail() = 0;
 
+	[[nodiscard]] mtpRequestId requestForOffset(int64 offset) const;
 	void cancelRequest(mtpRequestId requestId);
+	void retryInParts(const RequestData &requestData);
 	void makeRequest(const RequestData &requestData);
 	void normalPartLoaded(
 		const MTPupload_File &result,
@@ -273,6 +281,8 @@ private:
 	base::flat_map<mtpRequestId, RequestData> _sentRequests;
 	base::flat_map<int64, mtpRequestId> _requestByOffset;
 
+	base::flat_set<int64> _retryOffsets;
+	bool _useSmallRequests = false;
 	MTP::DcId _cdnDcId = 0;
 	QByteArray _cdnToken;
 	QByteArray _cdnEncryptionKey;

@@ -51,12 +51,13 @@ private:
 	};
 
 	bool readyToRequest() const override;
-	int64 takeNextRequestOffset() override;
+	bool allowLargeRequests() const override;
+	Storage::DownloadRequest takeNextRequest(int budget) override;
 	bool feedPart(int64 offset, const QByteArray &bytes) override;
 	void cancelOnFail() override;
 
 	void cancelForOffset(int64 offset);
-	void addToQueueWithPriority();
+	void scheduleRequests();
 
 	void checkStats();
 
@@ -66,6 +67,7 @@ private:
 	MTP::Sender _api;
 
 	PriorityQueue _requested;
+	bool _queueScheduled = false;
 	rpl::event_stream<LoadedPart> _parts;
 	rpl::event_stream<SpeedEstimate> _speedEstimate;
 

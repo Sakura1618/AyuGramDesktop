@@ -16,7 +16,6 @@ namespace {
 using namespace Media::Streaming;
 
 constexpr auto kPartSize = Loader::kPartSize;
-constexpr auto kRequestPartsCount = 32;
 
 } // namespace
 
@@ -83,9 +82,12 @@ Data::FileOrigin StreamedFileDownloader::fileOrigin() const {
 }
 
 void StreamedFileDownloader::requestParts() {
-	while (!_finished
+	const auto refill = (_partsRequested + kPartsPerRequest
+		<= kDownloadWindowParts);
+	while (refill
+		&& !_finished
 		&& _nextPartIndex < _partsCount
-		&& _partsRequested < kRequestPartsCount) {
+		&& _partsRequested < kDownloadWindowParts) {
 		requestPart();
 	}
 	_reader->continueDownloaderFromMainThread();

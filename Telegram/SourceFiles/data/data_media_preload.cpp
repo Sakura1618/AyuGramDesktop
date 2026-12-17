@@ -161,12 +161,12 @@ bool VideoPreload::readyToRequest() const {
 	return !_failed && (_nextRequestOffset < _parts.size() * part);
 }
 
-int64 VideoPreload::takeNextRequestOffset() {
+Storage::DownloadRequest VideoPreload::takeNextRequest(int) {
 	Expects(readyToRequest());
 
 	_requestedOffsets.emplace(_nextRequestOffset);
 	_nextRequestOffset += Storage::kDownloadPartSize;
-	return _requestedOffsets.back();
+	return { _requestedOffsets.back() };
 }
 
 bool VideoPreload::feedPart(

@@ -25,7 +25,7 @@ constexpr auto kSlicesInMemory = 2;
 
 // 1 MB of parts are requested from cloud ahead of reading demand.
 constexpr auto kPreloadPartsAhead = 8;
-constexpr auto kDownloaderRequestsLimit = 4;
+constexpr auto kDownloaderRequestsWhilePlaying = 4;
 
 using PartsMap = base::flat_map<uint32, QByteArray>;
 
@@ -965,85 +965,75 @@ void Reader::cancelForDownloader(
 		not_null<Storage::StreamedFileDownloader*> downloader) {
 	if (_attachedDownloader == downloader) {
 		_downloaderOffsetRequests.take();
+		_downloaderOffsetRequests.emplace(std::nullopt);
+		_downloaderOffsetAcks.take();
 		_attachedDownloader = nullptr;
 		_loader->clearAttachedDownloader();
+		continueDownloaderFromMainThread();
 	}
 }
 
 void Reader::enqueueDownloaderOffsets() {
-	auto offsets = _downloaderOffsetRequests.take();
-	if (!empty(offsets)) {
-		if (!empty(_offsetsForDownloader)) {
-			_offsetsForDownloader.insert(
-				end(_offsetsForDownloader),
-				std::make_move_iterator(begin(offsets)),
-				std::make_move_iterator(end(offsets)));
-			checkForDownloaderChange(offsets.size() + 1);
-		} else {
-			_offsetsForDownloader = std::move(offsets);
-			checkForDownloaderChange(offsets.size());
+	for (const auto offset : _downloaderOffsetRequests.take()) {
+		if (offset) {
+			_offsetsForDownloader.push_back(*offset);
+			continue;
 		}
-	}
-}
-
-void Reader::checkForDownloaderChange(int checkItemsCount) {
-	Expects(checkItemsCount <= _offsetsForDownloader.size());
-
-	// If a requested offset is less-or-equal of some previously requested
-	// offset, it means that the downloader was changed, ignore old offsets.
-	const auto end = _offsetsForDownloader.end();
-	const auto changed = std::adjacent_find(
-		end - checkItemsCount,
-		end,
-		[](uint32 first, uint32 second) { return (second <= first); });
-	if (changed != end) {
-		_offsetsForDownloader.erase(
-			begin(_offsetsForDownloader),
-			changed + 1);
+		if (!_streamingActive) {
+			_loader->stop();
+		} else {
+			for (const auto pending : _downloaderOffsetsRequested) {
+				if (!_loadingOffsets.contains(pending)) {
+					_loader->cancel(pending);
+				}
+			}
+			_loader->tryRemoveFromQueue();
+		}
+		_offsetsForDownloader.clear();
+		_downloaderOffsetsRequested.clear();
 		_downloaderReadCache.clear();
-		_downloaderOffsetAcks.take();
 	}
 }
 
 void Reader::checkForDownloaderReadyOffsets() {
-	// If a requested part is available right now we simply fire it on the
-	// main thread, until the first not-available-right-now offset is found.
-	const auto unavailableInBytes = [&](uint32 offset, QByteArray &&bytes) {
+	const auto cached = [&](uint32 offset) {
+		auto bytes = _slices.partForDownloader(offset);
+		if (!bytes.isEmpty()) {
+			return bytes;
+		}
+		const auto index = offset / kInSlice;
+		const auto i = _downloaderReadCache.find(index + 1);
+		if (i == end(_downloaderReadCache) || !i->second) {
+			return QByteArray();
+		}
+		const auto j = i->second->find(offset - index * kInSlice);
+		return (j != end(*i->second))
+			? std::move(j->second)
+			: QByteArray();
+	};
+	std::erase_if(_offsetsForDownloader, [&](uint32 offset) {
+		if (_downloaderOffsetsRequested.contains(offset)) {
+			return false;
+		}
+		auto bytes = cached(offset);
 		if (bytes.isEmpty()) {
-			return true;
+			return false;
 		}
 		crl::on_main(this, [=, bytes = std::move(bytes)]() mutable {
 			_partsForDownloader.fire({ int64(offset), std::move(bytes) });
 		});
-		return false;
-	};
-	const auto unavailableInCache = [&](uint32 offset) {
-		const auto index = (offset / kInSlice);
-		const auto sliceNumber = index + 1;
-		const auto i = _downloaderReadCache.find(sliceNumber);
-		if (i == end(_downloaderReadCache) || !i->second) {
-			return true;
-		}
-		const auto j = i->second->find(offset - index * kInSlice);
-		if (j == end(*i->second)) {
-			return true;
-		}
-		return unavailableInBytes(offset, std::move(j->second));
-	};
-	const auto unavailable = [&](uint32 offset) {
-		return unavailableInBytes(offset, _slices.partForDownloader(offset))
-			&& unavailableInCache(offset);
-	};
-	_offsetsForDownloader.erase(
-		begin(_offsetsForDownloader),
-		ranges::find_if(_offsetsForDownloader, unavailable));
+		return true;
+	});
 }
 
 void Reader::processDownloaderRequests() {
 	processCacheResults();
 	enqueueDownloaderOffsets();
-	checkForDownloaderReadyOffsets();
 	pruneDoneDownloaderRequests();
+	if (_offsetsForDownloader.size() == _downloaderOffsetsRequested.size()) {
+		return;
+	}
+	checkForDownloaderReadyOffsets();
 	if (!empty(_offsetsForDownloader)) {
 		pruneDownloaderCache(_offsetsForDownloader.front());
 		sendDownloaderRequests();
@@ -1071,12 +1061,17 @@ void Reader::pruneDoneDownloaderRequests() {
 }
 
 void Reader::sendDownloaderRequests() {
-	auto &&offsets = ranges::views::all(
-		_offsetsForDownloader
-	) | ranges::views::take(kDownloaderRequestsLimit);
-	for (const auto offset : offsets) {
-		if ((!_cacheHelper || !downloaderWaitForCachedSlice(offset))
-			&& _downloaderOffsetsRequested.emplace(offset).second) {
+	const auto limit = (_streamingActive
+		|| _loader->size() < Storage::kMinBulkDownloadSize)
+		? kDownloaderRequestsWhilePlaying
+		: Storage::kDownloadWindowParts;
+	for (const auto offset : _offsetsForDownloader) {
+		if (_downloaderOffsetsRequested.size() >= limit) {
+			break;
+		}
+		if (!_downloaderOffsetsRequested.contains(offset)
+			&& (!_cacheHelper || !downloaderWaitForCachedSlice(offset))) {
+			_downloaderOffsetsRequested.emplace(offset);
 			_loader->load(offset);
 		}
 	}

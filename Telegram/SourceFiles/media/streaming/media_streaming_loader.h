@@ -8,6 +8,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
 #pragma once
 
 #include "media/streaming/media_streaming_common.h"
+#include "storage/download_request.h"
 
 namespace Storage {
 class StreamedFileDownloader;
@@ -26,7 +27,7 @@ struct LoadedPart {
 
 class Loader {
 public:
-	static constexpr auto kPartSize = int64(128 * 1024);
+	static constexpr auto kPartSize = int64(Storage::kDownloadPartSize);
 
 	[[nodiscard]] virtual Storage::Cache::Key baseCacheKey() const = 0;
 	[[nodiscard]] virtual int64 size() const = 0;
@@ -57,10 +58,11 @@ class PriorityQueue {
 public:
 	bool add(int64 value);
 	bool remove(int64 value);
+	[[nodiscard]] bool contains(int64 value) const;
 	void resetPriorities();
 	[[nodiscard]] bool empty() const;
 	[[nodiscard]] std::optional<int64> front() const;
-	[[nodiscard]] std::optional<int64> take();
+	[[nodiscard]] Storage::DownloadRequest takeRequest(int64 size, int budget);
 	[[nodiscard]] base::flat_set<int64> takeInRange(int64 from, int64 till);
 	void clear();
 

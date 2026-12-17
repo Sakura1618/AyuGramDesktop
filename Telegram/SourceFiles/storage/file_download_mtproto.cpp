@@ -134,15 +134,28 @@ bool mtpFileLoader::readyToRequest() const {
 		&& (!_fullSize || _nextRequestOffset < _loadSize);
 }
 
-int64 mtpFileLoader::takeNextRequestOffset() {
+bool mtpFileLoader::allowLargeRequests() const {
+	return (_loadSize == _fullSize) && isLargeDocument(_fullSize);
+}
+
+Storage::DownloadRequest mtpFileLoader::takeNextRequest(int budget) {
 	Expects(readyToRequest());
 
-	const auto result = _nextRequestOffset;
-	_nextRequestOffset += Storage::kDownloadPartSize;
-	return result;
+	const auto offset = _nextRequestOffset;
+	const auto limit = Storage::DownloadRequestSize(
+		offset,
+		_loadSize - offset,
+		budget);
+	_nextRequestOffset += limit;
+	return { offset, limit };
 }
 
 bool mtpFileLoader::feedPart(int64 offset, const QByteArray &bytes) {
+	if (allowLargeRequests()
+		&& !Storage::ValidDownloadPart(offset, bytes.size(), _fullSize)) {
+		cancelOnFail();
+		return false;
+	}
 	const auto buffer = bytes::make_span(bytes);
 	if (!writeResultPart(offset, buffer)) {
 		return false;

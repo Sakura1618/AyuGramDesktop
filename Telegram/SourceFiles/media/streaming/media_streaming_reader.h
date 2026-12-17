@@ -231,7 +231,6 @@ private:
 	void sendDownloaderRequests();
 	[[nodiscard]] bool downloaderWaitForCachedSlice(uint32 offset);
 	void enqueueDownloaderOffsets();
-	void checkForDownloaderChange(int checkItemsCount);
 	void checkForDownloaderReadyOffsets();
 
 	void refreshLoaderPriority();
@@ -272,7 +271,7 @@ private:
 
 	// Communication from main thread to streaming thread.
 	// Streaming thread to main thread communicates using crl::on_main.
-	base::thread_safe_queue<uint32> _downloaderOffsetRequests;
+	base::thread_safe_queue<std::optional<uint32>> _downloaderOffsetRequests;
 	base::thread_safe_queue<uint32> _downloaderOffsetAcks;
 
 	rpl::lifetime _lifetime;

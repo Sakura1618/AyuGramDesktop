@@ -50,6 +50,10 @@ bool PriorityQueue::remove(int64 value) {
 	return true;
 }
 
+bool PriorityQueue::contains(int64 value) const {
+	return ranges::find(_data, value, &Entry::value) != end(_data);
+}
+
 bool PriorityQueue::empty() const {
 	return _data.empty();
 }
@@ -60,13 +64,27 @@ std::optional<int64> PriorityQueue::front() const {
 		: std::make_optional(_data.front().value);
 }
 
-std::optional<int64> PriorityQueue::take() {
-	if (_data.empty()) {
-		return std::nullopt;
+Storage::DownloadRequest PriorityQueue::takeRequest(int64 size, int budget) {
+	Expects(!_data.empty());
+
+	const auto first = _data.front();
+	const auto part = Storage::kDownloadPartSize;
+	auto available = part;
+	for (auto i = _data.begin() + 1; i != end(_data); ++i) {
+		if (available >= budget
+			|| available >= Storage::kMaxDownloadRequest
+			|| i->priority != first.priority
+			|| i->value != first.value + available) {
+			break;
+		}
+		available += part;
 	}
-	const auto result = _data.front().value;
-	_data.erase(_data.begin());
-	return result;
+	const auto limit = Storage::DownloadRequestSize(
+		first.value,
+		size - first.value,
+		std::min(budget, available));
+	_data.erase(_data.begin(), _data.begin() + limit / part);
+	return { first.value, limit };
 }
 
 base::flat_set<int64> PriorityQueue::takeInRange(int64 from, int64 till) {

@@ -31,7 +31,7 @@ namespace {
 
 using Loader = Media::Streaming::Loader;
 using LoadedPart = Media::Streaming::LoadedPart;
-constexpr auto WindowParts = 8;
+constexpr auto WindowParts = Storage::kDownloadWindowParts;
 constexpr auto MaxTransfers = 3;
 constexpr auto ScanLimit = 100;
 
@@ -970,7 +970,10 @@ void Service::resolved(qint64 id, quint64 serial, HistoryItem *item) {
 }
 
 void Service::requestParts(Run &r) {
-	const auto until = std::min<qint64>(r.size, r.offset + WindowParts * Loader::kPartSize);
+	const auto start = r.offset - (r.offset % Storage::kMaxDownloadRequest);
+	const auto until = std::min<qint64>(
+		r.size,
+		start + WindowParts * Loader::kPartSize);
 	while (r.requested < until) {
 		r.loader->load(r.requested);
 		r.requested += Loader::kPartSize;
